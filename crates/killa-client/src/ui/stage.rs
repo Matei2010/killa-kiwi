@@ -262,7 +262,8 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         rx_cfg.muted = !rx_cfg.muted;
                                         changed = true;
                                     }
-                                    ui.add(
+                                    ui.add_sized(
+                                        Vec2::new(88.0, 18.0),
                                         egui::Slider::new(&mut rx_cfg.volume, 0.0..=2.0)
                                             .show_value(false)
                                             .text(""),

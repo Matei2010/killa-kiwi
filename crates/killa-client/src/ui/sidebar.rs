@@ -42,7 +42,14 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
             draw_quota_bar(ui, &app.server_stats, &pal);
             ui.separator();
 
-            ScrollArea::vertical().max_height((ui.available_height() - 215.0).max(90.0)).show(ui, |ui| {
+            // Reserve exact bottom height for tab strip + user dock (zero overlap, no bottom_up quirks).
+            let dock_reserve = 168.0;
+            let scroll_h = (ui.available_height() - dock_reserve).max(90.0);
+            ScrollArea::vertical()
+                .id_salt("killa_sidebar_channels")
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                 // Text channels
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("TEXT CHANNELS").size(10.0).strong().color(pal.text_dim));
@@ -139,107 +146,102 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 }
             });
 
-            // Bottom quick navigation + user dock (reset to top_down inside frame so widgets never overlap!)
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                egui::Frame::new()
-                    .fill(pal.card)
-                    .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                draw_avatar_circle(
-                                    ui,
-                                    &app.username,
-                                    app.my_accent,
-                                    13.0,
-                                    app.am_speaking,
-                                    &pal,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.label(RichText::new(&app.username).strong().size(12.5));
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} kbps · {}",
-                                            app.audio_sender.bitrate_kbps,
-                                            app.audio_sender.denoise.label().split(' ').next().unwrap_or("")
-                                        ))
-                                        .size(10.0)
-                                        .color(pal.accent),
-                                    );
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let mute_btn = egui::Button::new(
-                                    RichText::new(if app.muted { "🔇 Unmute" } else { "🎙 Mute" }).size(11.0),
-                                )
-                                .fill(if app.muted { pal.crimson } else { pal.panel });
-                                if ui.add(mute_btn).clicked() {
-                                    app.toggle_mute();
-                                }
+            // Bottom quick navigation + user dock in deterministic top_down layout.
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for (tab, label) in [
+                    (AppTab::Stage, "📺 Stage"),
+                    (AppTab::Chat, "💬 Chat"),
+                    (AppTab::Soundboard, "🔊 SFX"),
+                    (AppTab::Settings, "⚙ Settings"),
+                ] {
+                    let active = app.active_tab == tab;
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(label)
+                                    .size(11.0)
+                                    .color(if active { pal.bg } else { pal.text }),
+                            )
+                            .fill(if active { pal.accent } else { pal.card }),
+                        )
+                        .clicked()
+                    {
+                        app.active_tab = tab;
+                    }
+                }
+                let hud_btn = ui.small_button(if app.show_telemetry_hud { "📊 HUD ON" } else { "📊 HUD" });
+                if hud_btn.clicked() {
+                    app.show_telemetry_hud = !app.show_telemetry_hud;
+                }
+            });
 
-                                let deaf_btn = egui::Button::new(
-                                    RichText::new(if app.deafened { "🔕 Undeaf" } else { "🎧 Deaf" }).size(11.0),
-                                )
-                                .fill(if app.deafened { pal.crimson } else { pal.panel });
-                                if ui.add(deaf_btn).clicked() {
-                                    app.toggle_deafen();
-                                }
-
-                                let stream_btn = egui::Button::new(
-                                    RichText::new(if app.is_streaming { "⏹ Stop" } else { "🖥 Live" })
-                                        .size(11.0)
-                                        .color(if app.is_streaming { Color32::WHITE } else { pal.bg }),
-                                )
-                                .fill(if app.is_streaming { pal.crimson } else { pal.accent });
-                                if ui.add(stream_btn).clicked() {
-                                    app.toggle_streaming();
-                                }
-
-                                if ui.small_button("🎬 30s Clip").clicked() {
-                                    app.save_replay_clip();
-                                }
-                                if app.my_voice_channel.is_some() && ui.small_button("✖ Leave").clicked() {
-                                    app.leave_voice();
-                                }
-                            });
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        draw_avatar_circle(
+                            ui,
+                            &app.username,
+                            app.my_accent,
+                            13.0,
+                            app.am_speaking,
+                            &pal,
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&app.username).strong().size(12.5));
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} kbps · {}",
+                                    app.audio_sender.bitrate_kbps,
+                                    app.audio_sender.denoise.label().split(' ').next().unwrap_or("")
+                                ))
+                                .size(10.0)
+                                .color(pal.accent),
+                            );
                         });
                     });
-
-                ui.add_space(6.0);
-                // Tab buttons (reset layout to top_down so wrapped rows stack neatly above the card!)
-                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for (tab, label) in [
-                            (AppTab::Stage, "📺 Stage"),
-                            (AppTab::Chat, "💬 Chat"),
-                            (AppTab::Soundboard, "🔊 SFX"),
-                            (AppTab::Settings, "⚙ Settings"),
-                        ] {
-                            let active = app.active_tab == tab;
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(label)
-                                            .size(11.0)
-                                            .color(if active { pal.bg } else { pal.text }),
-                                    )
-                                    .fill(if active { pal.accent } else { pal.card }),
-                                )
-                                .clicked()
-                            {
-                                app.active_tab = tab;
-                            }
+                        let mute_btn = egui::Button::new(
+                            RichText::new(if app.muted { "🔇 Unmute" } else { "🎙 Mute" }).size(11.0),
+                        )
+                        .fill(if app.muted { pal.crimson } else { pal.panel });
+                        if ui.add(mute_btn).clicked() {
+                            app.toggle_mute();
                         }
-                        let hud_btn = ui.small_button(if app.show_telemetry_hud { "📊 HUD ON" } else { "📊 HUD" });
-                        if hud_btn.clicked() {
-                            app.show_telemetry_hud = !app.show_telemetry_hud;
+
+                        let deaf_btn = egui::Button::new(
+                            RichText::new(if app.deafened { "🔕 Undeaf" } else { "🎧 Deaf" }).size(11.0),
+                        )
+                        .fill(if app.deafened { pal.crimson } else { pal.panel });
+                        if ui.add(deaf_btn).clicked() {
+                            app.toggle_deafen();
+                        }
+
+                        let stream_btn = egui::Button::new(
+                            RichText::new(if app.is_streaming { "⏹ Stop" } else { "🖥 Live" })
+                                .size(11.0)
+                                .color(if app.is_streaming { Color32::WHITE } else { pal.bg }),
+                        )
+                        .fill(if app.is_streaming { pal.crimson } else { pal.accent });
+                        if ui.add(stream_btn).clicked() {
+                            app.toggle_streaming();
+                        }
+
+                        if ui.small_button("🎬 30s Clip").clicked() {
+                            app.save_replay_clip();
+                        }
+                        if app.my_voice_channel.is_some() && ui.small_button("✖ Leave").clicked() {
+                            app.leave_voice();
                         }
                     });
                 });
-            });
         });
 }
