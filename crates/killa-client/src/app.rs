@@ -18,8 +18,8 @@ use crate::media_bridge::MediaBridge;
 use crate::net::{derive_bootstrap_room_cipher, spawn_client, NetCommand, NetEvent, NetHandle};
 use crate::p2p::{run_p2p_self_check, P2pSelfCheck};
 use crate::theme::{
-    draw_flashy_warning_banner, draw_update_banner, format_quota_bytes,
-    install_system_fallback_fonts, KillaPalette,
+    card_shadow, draw_flashy_warning_banner, draw_update_banner, format_quota_bytes,
+    install_system_fallback_fonts, segmented_button, segmented_pill_frame, KillaPalette,
 };
 use crate::ui::settings::SettingsTab;
 use crate::updater::{UpdateState, UpdaterHandle, DEFAULT_UPDATE_REPO};
@@ -63,6 +63,8 @@ pub struct LaunchOptions {
     pub screenshot_path: Option<PathBuf>,
     pub preview_warning: bool,
     pub preview_stage: bool,
+    pub preview_tab: Option<String>,
+    pub preview_theme: Option<ThemePreset>,
     pub log_file_path: PathBuf,
     pub auto_join_voice: bool,
     pub auto_stream: bool,
@@ -179,6 +181,8 @@ impl KillaApp {
             screenshot_path,
             preview_warning,
             preview_stage,
+            preview_tab,
+            preview_theme,
             log_file_path,
             auto_join_voice,
             auto_stream,
@@ -195,6 +199,8 @@ impl KillaApp {
         let saved = load_prefs();
         let persist_prefs = !preview_warning
             && !preview_stage
+            && preview_tab.is_none()
+            && preview_theme.is_none()
             && !smoke_test
             && screenshot_path.is_none()
             && !auto_join_voice
@@ -208,9 +214,8 @@ impl KillaApp {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
         let updater = UpdaterHandle::default();
-        let theme = saved
-            .as_ref()
-            .map(|p| p.theme)
+        let theme = preview_theme
+            .or_else(|| saved.as_ref().map(|p| p.theme))
             .unwrap_or(ThemePreset::KillaKiwiDark);
         install_system_fallback_fonts(&cc.egui_ctx);
         KillaPalette::for_preset(theme).apply_to_egui(&cc.egui_ctx);
@@ -346,15 +351,60 @@ impl KillaApp {
 
         if preview_stage {
             app.connected = true;
-            app.active_tab = AppTab::Stage;
+            app.active_tab = match preview_tab.as_deref() {
+                Some("chat") => AppTab::Chat,
+                Some("soundboard") | Some("sfx") => AppTab::Soundboard,
+                Some("settings") => AppTab::Settings,
+                _ => AppTab::Stage,
+            };
             app.my_user_id = Some(1);
             app.my_voice_channel = Some(2);
-            app.rtt_ms = 42.0;
+            app.active_text_channel = Some(1);
+            app.rtt_ms = 28.0;
             app.channels = vec![
                 ChannelInfo { id: 1, name: "general".into(), kind: ChannelKind::Text, topic: "Killa Kiwi HQ".into() },
+                ChannelInfo { id: 4, name: "clips-and-media".into(), kind: ChannelKind::Text, topic: "120fps highlights".into() },
                 ChannelInfo { id: 2, name: "Killa Lounge".into(), kind: ChannelKind::Voice, topic: String::new() },
                 ChannelInfo { id: 3, name: "Gaming 120Hz".into(), kind: ChannelKind::Voice, topic: String::new() },
             ];
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            app.messages_by_channel.insert(
+                1,
+                vec![
+                    ChatMessage {
+                        id: 1,
+                        channel_id: 1,
+                        author_id: 2,
+                        author_name: "SS HH 88".into(),
+                        content: "yo 120fps HEVC stream looks super crisp now 🔥".into(),
+                        encrypted: false,
+                        timestamp_unix_ms: now_ms - 120_000,
+                        edited: false,
+                        reply_to: None,
+                        attachment: None,
+                        reactions: vec![killa_protocol::ReactionSummary {
+                            emoji: "🥝".into(),
+                            users: vec![1, 2],
+                        }],
+                    },
+                    ChatMessage {
+                        id: 2,
+                        channel_id: 1,
+                        author_id: 1,
+                        author_name: app.username.clone(),
+                        content: "P2P direct link is up — 0 MB server egress used!".into(),
+                        encrypted: false,
+                        timestamp_unix_ms: now_ms - 45_000,
+                        edited: false,
+                        reply_to: Some(1),
+                        attachment: None,
+                        reactions: vec![killa_protocol::ReactionSummary {
+                            emoji: "⚡".into(),
+                            users: vec![2],
+                        }],
+                    },
+                ],
+            );
             let mut st_cfg = VideoSenderConfig::default();
             st_cfg.height = 1080;
             st_cfg.fps = 120;
@@ -1137,9 +1187,29 @@ impl eframe::App for KillaApp {
                     crate::ui::connect::show(self, ui);
                 });
         } else {
-            egui::Panel::left("killa_sidebar")
-                .exact_size(250.0)
+            let pal = self.palette();
+            egui::Panel::left("killa_nav_rail")
+                .exact_size(60.0)
                 .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.rail)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ui, |ui| {
+                    crate::ui::sidebar::show_nav_rail(self, ui);
+                });
+
+            egui::Panel::left("killa_sidebar")
+                .exact_size(244.0)
+                .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.panel)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .inner_margin(egui::Margin::ZERO),
+                )
                 .show(ui, |ui| {
                     crate::ui::sidebar::show(self, ui);
                 });
@@ -1147,8 +1217,8 @@ impl eframe::App for KillaApp {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(self.palette().bg)
-                        .inner_margin(egui::Margin::same(10)),
+                        .fill(pal.bg)
+                        .inner_margin(egui::Margin::same(14)),
                 )
                 .show(ui, |ui| {
                     // Auto-update banner if a newer GitHub Release exists or check failed.
@@ -1246,14 +1316,54 @@ impl eframe::App for KillaApp {
             egui::Window::new("Create Channel")
                 .collapsible(false)
                 .resizable(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.panel)
+                        .stroke(Stroke::new(1.0, pal.border_strong))
+                        .corner_radius(CornerRadius::same(14))
+                        .shadow(card_shadow(&pal))
+                        .inner_margin(egui::Margin::same(16)),
+                )
                 .show(&ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.new_channel_kind, ChannelKind::Text, "# Text");
-                        ui.selectable_value(&mut self.new_channel_kind, ChannelKind::Voice, "🔊 Voice");
+                    segmented_pill_frame(&pal).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if segmented_button(
+                                ui,
+                                "# Text",
+                                self.new_channel_kind == ChannelKind::Text,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                self.new_channel_kind = ChannelKind::Text;
+                            }
+                            if segmented_button(
+                                ui,
+                                "Voice",
+                                self.new_channel_kind == ChannelKind::Voice,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                self.new_channel_kind = ChannelKind::Voice;
+                            }
+                        });
                     });
+                    ui.add_space(6.0);
                     ui.text_edit_singleline(&mut self.new_channel_name);
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Create").clicked() && !self.new_channel_name.trim().is_empty() {
+                        let create_btn = egui::Button::new(
+                            RichText::new("Create").strong().color(if pal.is_light {
+                                egui::Color32::WHITE
+                            } else {
+                                pal.bg
+                            }),
+                        )
+                        .fill(pal.accent)
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(create_btn).clicked() && !self.new_channel_name.trim().is_empty() {
                             if let Some(net) = &self.net {
                                 net.send_ctrl(ClientMsg::CreateChannel {
                                     name: self.new_channel_name.trim().to_string(),
@@ -1268,7 +1378,6 @@ impl eframe::App for KillaApp {
                             self.show_new_channel_modal = false;
                         }
                     });
-                    let _ = pal;
                 });
         }
 
@@ -1276,18 +1385,28 @@ impl eframe::App for KillaApp {
         if !self.toasts.is_empty() {
             let pal = self.palette();
             egui::Area::new(egui::Id::unique("killa_toasts"))
-                .anchor(egui::Align2::RIGHT_BOTTOM, egui::Vec2::new(-16.0, -16.0))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::Vec2::new(-18.0, -18.0))
                 .show(&ctx, |ui| {
                     for (txt, _) in &self.toasts {
-                        egui::Frame::new()
+                        let resp = egui::Frame::new()
                             .fill(pal.card)
-                            .stroke(Stroke::new(1.2, pal.accent))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .stroke(Stroke::new(1.0, pal.border_strong))
+                            .corner_radius(CornerRadius::same(10))
+                            .shadow(card_shadow(&pal))
+                            .inner_margin(egui::Margin::symmetric(14, 9))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(txt).size(12.0));
+                                ui.label(RichText::new(txt).size(12.0).color(pal.text));
                             });
-                        ui.add_space(4.0);
+                        let r = resp.response.rect;
+                        ui.painter().rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::Pos2::new(r.left(), r.top() + 6.0),
+                                egui::Vec2::new(3.5, (r.height() - 12.0).max(8.0)),
+                            ),
+                            CornerRadius::same(255),
+                            pal.accent,
+                        );
+                        ui.add_space(6.0);
                     }
                 });
         }

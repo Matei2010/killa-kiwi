@@ -39,6 +39,14 @@ struct Args {
     #[arg(long)]
     preview_stage: bool,
 
+    /// Optional tab to open in preview mode (`stage`, `chat`, `soundboard`, `settings`).
+    #[arg(long)]
+    preview_tab: Option<String>,
+
+    /// Optional theme override for UI verification (`dark`, `light`, `energy`).
+    #[arg(long)]
+    preview_theme: Option<String>,
+
     /// Explicit debug log file path (defaults to `%APPDATA%/KillaKiwi/Client/logs/killa-client-<pid>.log`).
     #[arg(long)]
     log_file: Option<PathBuf>,
@@ -208,6 +216,13 @@ fn main() -> eframe::Result<()> {
         std::process::exit(0);
     }
 
+    let preview_theme = match args.preview_theme.as_deref() {
+        Some("light") => Some(killa_protocol::ThemePreset::KillaDryLight),
+        Some("energy") => Some(killa_protocol::ThemePreset::KillaEnergy),
+        Some("dark") => Some(killa_protocol::ThemePreset::KillaKiwiDark),
+        _ => None,
+    };
+
     let launch_cfg = app::LaunchOptions {
         auto_invite: args.invite.clone(),
         auto_name: args.name.clone(),
@@ -215,6 +230,8 @@ fn main() -> eframe::Result<()> {
         screenshot_path: args.screenshot.clone(),
         preview_warning: args.preview_warning,
         preview_stage: args.preview_stage,
+        preview_tab: args.preview_tab.clone(),
+        preview_theme,
         log_file_path: log_path,
         auto_join_voice: args.auto_join_voice,
         auto_stream: args.auto_stream,

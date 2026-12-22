@@ -1,8 +1,11 @@
-use egui::{CornerRadius, RichText, ScrollArea, Stroke, Vec2};
+use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Vec2};
 use killa_protocol::{DenoiseMode, ThemePreset, VideoCodec};
 
 use crate::app::KillaApp;
-use crate::theme::{pill_badge, preset_label};
+use crate::theme::{
+    draw_avatar_circle, pill_badge, preset_label, section_card, segmented_button,
+    segmented_pill_frame, toggle_row, KillaPalette,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SettingsTab {
@@ -16,193 +19,336 @@ pub enum SettingsTab {
 
 pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
-    ui.horizontal(|ui| {
-        for (tab, label) in [
-            (SettingsTab::AudioSender, "🎙 Audio (Sender)"),
-            (SettingsTab::VideoSender, "🖥 Video (120fps)"),
-            (SettingsTab::Participants, "👥 Participants (Receiver)"),
-            (SettingsTab::Hardware, "🧩 GPU & Codecs"),
-            (SettingsTab::SecurityAndTheme, "🔒 E2EE & Theme"),
-        ] {
-            let sel = app.settings_tab == tab;
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(label)
-                            .strong()
-                            .color(if sel { pal.bg } else { pal.text }),
-                    )
-                    .fill(if sel { pal.accent } else { pal.card }),
-                )
-                .clicked()
-            {
-                app.settings_tab = tab;
-            }
-        }
-    });
-    ui.separator();
 
-    ScrollArea::vertical().show(ui, |ui| {
-        match app.settings_tab {
-            SettingsTab::AudioSender => show_audio_sender(app, ui),
-            SettingsTab::VideoSender => show_video_sender(app, ui),
-            SettingsTab::Participants => show_participants_receiver(app, ui),
-            SettingsTab::Hardware => show_hardware(app, ui),
-            SettingsTab::SecurityAndTheme => show_security_theme(app, ui),
-        }
+    // Segmented pill navigation bar
+    ui.horizontal_wrapped(|ui| {
+        segmented_pill_frame(&pal).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (tab, label) in [
+                    (SettingsTab::AudioSender, "Audio"),
+                    (SettingsTab::VideoSender, "Video & P2P"),
+                    (SettingsTab::Participants, "Participants"),
+                    (SettingsTab::Hardware, "GPU & Codecs"),
+                    (SettingsTab::SecurityAndTheme, "Security & App"),
+                ] {
+                    if segmented_button(ui, label, app.settings_tab == tab, &pal).clicked() {
+                        app.settings_tab = tab;
+                    }
+                }
+            });
+        });
     });
+    ui.add_space(10.0);
+
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let max_w = 860.0_f32.min(ui.available_width());
+            ui.set_max_width(max_w);
+            match app.settings_tab {
+                SettingsTab::AudioSender => show_audio_sender(app, ui),
+                SettingsTab::VideoSender => show_video_sender(app, ui),
+                SettingsTab::Participants => show_participants_receiver(app, ui),
+                SettingsTab::Hardware => show_hardware(app, ui),
+                SettingsTab::SecurityAndTheme => show_security_theme(app, ui),
+            }
+            ui.add_space(18.0);
+        });
 }
 
 fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
     let mut changed = false;
 
-    ui.heading("Studio Audio & Noise Cancellation (Sender)");
     ui.label(
-        RichText::new("48 kHz pure-Rust Opus up to 510 kbps stereo + RNNoise / Killa Ultra AI denoiser.")
+        RichText::new("Studio Audio & Noise Cancellation")
+            .size(19.0)
+            .strong()
+            .color(pal.text),
+    );
+    ui.label(
+        RichText::new("48 kHz pure-Rust Opus up to 510 kbps stereo with RNNoise / Killa Ultra AI denoiser.")
+            .size(12.0)
             .color(pal.text_dim),
     );
     ui.add_space(10.0);
 
-    // Live mic meter + loopback test
+    // Live mic meter card
     let meter = app.media.mic_meter();
-    egui::Frame::new()
-        .fill(pal.card)
-        .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(12))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("LIVE MIC METER").strong().size(11.0));
-                pill_badge(
-                    ui,
-                    if meter.gate_open { "GATE OPEN" } else { "GATE CLOSED" },
-                    if meter.gate_open { pal.accent_dim } else { pal.panel },
-                    if meter.gate_open { pal.accent } else { pal.text_dim },
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "RMS {:.1} dB · Peak {:.1} dB · VAD {:.0}%",
-                        meter.rms_db,
-                        meter.peak_db,
-                        meter.vad_prob * 100.0
-                    ))
-                    .monospace()
-                    .size(11.0)
-                    .color(pal.text_dim),
-                );
-            });
-            let norm = ((meter.rms_db + 72.0) / 72.0).clamp(0.0, 1.0);
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(4), pal.bg);
-            let mut fill = rect;
-            fill.set_width(rect.width() * norm);
-            ui.painter().rect_filled(fill, CornerRadius::same(4), pal.accent);
-
-            ui.add_space(6.0);
-            if ui
-                .checkbox(&mut app.mic_loopback_test, "🎧 Live Mic Loopback Test (hear your own post-DSP / post-Opus voice)")
-                .changed()
-            {
-                app.media.set_loopback_test(app.mic_loopback_test);
-            }
+    section_card(ui, "LIVE MIC METER", None, &pal, |ui| {
+        ui.horizontal(|ui| {
+            pill_badge(
+                ui,
+                if meter.gate_open {
+                    "GATE OPEN"
+                } else {
+                    "GATE CLOSED"
+                },
+                if meter.gate_open {
+                    pal.accent_soft
+                } else {
+                    pal.panel
+                },
+                if meter.gate_open {
+                    pal.accent
+                } else {
+                    pal.text_dim
+                },
+            );
+            ui.label(
+                RichText::new(format!(
+                    "RMS {:.1} dB  ·  Peak {:.1} dB  ·  VAD {:.0}%",
+                    meter.rms_db,
+                    meter.peak_db,
+                    meter.vad_prob * 100.0
+                ))
+                .monospace()
+                .size(11.0)
+                .color(pal.text_dim),
+            );
         });
 
-    ui.add_space(12.0);
-    // Input / Output device pickers
-    ui.horizontal(|ui| {
-        ui.label("Input Mic:");
-        egui::ComboBox::from_id_salt("in_dev")
-            .selected_text(app.selected_input_dev.as_deref().unwrap_or("System Default"))
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(app.selected_input_dev.is_none(), "System Default").clicked() {
-                    app.selected_input_dev = None;
-                    app.media.restart_audio(None, app.selected_output_dev.as_deref(), app.audio_sender.clone());
-                }
-                for d in app.media.input_devices.clone() {
-                    if ui.selectable_label(app.selected_input_dev.as_deref() == Some(&d), &d).clicked() {
-                        app.selected_input_dev = Some(d.clone());
-                        app.media.restart_audio(Some(&d), app.selected_output_dev.as_deref(), app.audio_sender.clone());
-                    }
-                }
-            });
-        if ui.small_button("↻ Refresh").clicked() {
-            app.media.refresh_sources();
+        let norm = ((meter.rms_db + 72.0) / 72.0).clamp(0.0, 1.0);
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 12.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(255), pal.bg);
+        let fill_w = rect.width() * norm;
+        if fill_w > 2.0 {
+            let bar_col = if norm > 0.85 {
+                pal.crimson
+            } else if norm > 0.65 {
+                pal.warn
+            } else {
+                pal.accent
+            };
+            let mut fill = rect;
+            fill.set_width(fill_w);
+            p.rect_filled(fill, CornerRadius::same(255), bar_col);
         }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Output Speakers:");
-        egui::ComboBox::from_id_salt("out_dev")
-            .selected_text(app.selected_output_dev.as_deref().unwrap_or("System Default"))
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(app.selected_output_dev.is_none(), "System Default").clicked() {
-                    app.selected_output_dev = None;
-                    app.media.restart_audio(app.selected_input_dev.as_deref(), None, app.audio_sender.clone());
-                }
-                for d in app.media.output_devices.clone() {
-                    if ui.selectable_label(app.selected_output_dev.as_deref() == Some(&d), &d).clicked() {
-                        app.selected_output_dev = Some(d.clone());
-                        app.media.restart_audio(app.selected_input_dev.as_deref(), Some(&d), app.audio_sender.clone());
-                    }
-                }
-            });
+
+        ui.add_space(4.0);
+        if toggle_row(
+            ui,
+            "Live Mic Loopback Test",
+            Some("Hear your own post-DSP / post-Opus voice locally"),
+            &mut app.mic_loopback_test,
+            &pal,
+        ) {
+            app.media.set_loopback_test(app.mic_loopback_test);
+        }
     });
 
     ui.add_space(10.0);
-    changed |= ui
-        .add(
-            egui::Slider::new(&mut app.audio_sender.bitrate_kbps, 32..=510)
-                .text("Opus Bitrate (kbps) — 510 = Studio Max"),
-        )
-        .changed();
-
-    ui.horizontal(|ui| {
-        ui.label("Frame Size (Latency):");
-        for ms in [5u32, 10, 20] {
-            if ui
-                .selectable_label(app.audio_sender.frame_ms == ms, format!("{ms} ms"))
-                .clicked()
-            {
-                app.audio_sender.frame_ms = ms;
-                changed = true;
+    // Devices & Encoding card
+    section_card(ui, "DEVICES & ENCODING", None, &pal, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Input Mic").size(12.0).color(pal.text_dim));
+            egui::ComboBox::from_id_salt("in_dev")
+                .selected_text(app.selected_input_dev.as_deref().unwrap_or("System Default"))
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(app.selected_input_dev.is_none(), "System Default")
+                        .clicked()
+                    {
+                        app.selected_input_dev = None;
+                        app.media.restart_audio(
+                            None,
+                            app.selected_output_dev.as_deref(),
+                            app.audio_sender.clone(),
+                        );
+                    }
+                    for d in app.media.input_devices.clone() {
+                        if ui
+                            .selectable_label(app.selected_input_dev.as_deref() == Some(&d), &d)
+                            .clicked()
+                        {
+                            app.selected_input_dev = Some(d.clone());
+                            app.media.restart_audio(
+                                Some(&d),
+                                app.selected_output_dev.as_deref(),
+                                app.audio_sender.clone(),
+                            );
+                        }
+                    }
+                });
+            if ui.small_button("↻ Refresh").clicked() {
+                app.media.refresh_sources();
             }
-        }
+        });
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Output Speakers")
+                    .size(12.0)
+                    .color(pal.text_dim),
+            );
+            egui::ComboBox::from_id_salt("out_dev")
+                .selected_text(
+                    app.selected_output_dev
+                        .as_deref()
+                        .unwrap_or("System Default"),
+                )
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(app.selected_output_dev.is_none(), "System Default")
+                        .clicked()
+                    {
+                        app.selected_output_dev = None;
+                        app.media.restart_audio(
+                            app.selected_input_dev.as_deref(),
+                            None,
+                            app.audio_sender.clone(),
+                        );
+                    }
+                    for d in app.media.output_devices.clone() {
+                        if ui
+                            .selectable_label(app.selected_output_dev.as_deref() == Some(&d), &d)
+                            .clicked()
+                        {
+                            app.selected_output_dev = Some(d.clone());
+                            app.media.restart_audio(
+                                app.selected_input_dev.as_deref(),
+                                Some(&d),
+                                app.audio_sender.clone(),
+                            );
+                        }
+                    }
+                });
+        });
+
+        ui.add_space(4.0);
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut app.audio_sender.bitrate_kbps, 32..=510)
+                    .text("Opus Bitrate (kbps) — 510 = Studio Max"),
+            )
+            .changed();
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Frame Size (Latency)")
+                    .size(12.0)
+                    .color(pal.text_dim),
+            );
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for ms in [5u32, 10, 20] {
+                        if segmented_button(
+                            ui,
+                            &format!("{ms} ms"),
+                            app.audio_sender.frame_ms == ms,
+                            &pal,
+                        )
+                        .clicked()
+                        {
+                            app.audio_sender.frame_ms = ms;
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Noise Cancellation")
+                    .size(12.0)
+                    .color(pal.text_dim),
+            );
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for mode in [DenoiseMode::Off, DenoiseMode::Rnnoise, DenoiseMode::KillaUltra] {
+                        if segmented_button(
+                            ui,
+                            mode.label(),
+                            app.audio_sender.denoise == mode,
+                            &pal,
+                        )
+                        .clicked()
+                        {
+                            app.audio_sender.denoise = mode;
+                            changed = true;
+                        }
+                    }
+                });
+            });
+        });
     });
 
-    ui.horizontal(|ui| {
-        ui.label("Noise Cancellation:");
-        for mode in [DenoiseMode::Off, DenoiseMode::Rnnoise, DenoiseMode::KillaUltra] {
-            if ui
-                .selectable_label(app.audio_sender.denoise == mode, mode.label())
-                .clicked()
-            {
-                app.audio_sender.denoise = mode;
-                changed = true;
-            }
-        }
+    ui.add_space(10.0);
+    // DSP & Voice processing card
+    section_card(ui, "DSP & VOICE PROCESSING", None, &pal, |ui| {
+        changed |= toggle_row(
+            ui,
+            "Stereo Audio",
+            Some("Transmit full stereo image instead of mono"),
+            &mut app.audio_sender.stereo,
+            &pal,
+        );
+        changed |= toggle_row(
+            ui,
+            "Voice Compressor / AGC + Brickwall Limiter",
+            Some("Balances quiet and loud speech automatically"),
+            &mut app.audio_sender.compressor_agc,
+            &pal,
+        );
+        changed |= toggle_row(
+            ui,
+            "DTX (Silence Suppression)",
+            Some("Saves bandwidth during silence"),
+            &mut app.audio_sender.dtx,
+            &pal,
+        );
+        changed |= toggle_row(
+            ui,
+            "In-Band FEC",
+            Some("Recovers dropped voice packets gracefully"),
+            &mut app.audio_sender.fec,
+            &pal,
+        );
+        changed |= toggle_row(
+            ui,
+            "Dual Saver Audio Layer (48 kbps)",
+            Some("Lets friends on slow Wi-Fi subscribe to low-bitrate voice"),
+            &mut app.audio_sender.dual_saver_layer,
+            &pal,
+        );
+        changed |= toggle_row(
+            ui,
+            "Push-to-Talk Mode (Right Alt / V)",
+            None,
+            &mut app.audio_sender.push_to_talk,
+            &pal,
+        );
+        ui.add_space(4.0);
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut app.audio_sender.noise_gate_db, -80.0..=-15.0)
+                    .text("Noise Gate (dB)"),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut app.audio_sender.high_pass_hz, 0.0..=180.0)
+                    .text("High-Pass Rumble Filter (Hz)"),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut app.audio_sender.vad_threshold, 0.05..=0.95)
+                    .text("VAD Trigger Threshold"),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut app.audio_sender.input_gain, 0.2..=3.0)
+                    .text("Input Gain"),
+            )
+            .changed();
     });
-
-    changed |= ui.checkbox(&mut app.audio_sender.stereo, "Stereo Audio").changed();
-    changed |= ui.checkbox(&mut app.audio_sender.compressor_agc, "Voice Compressor / AGC + Brickwall Limiter").changed();
-    changed |= ui.checkbox(&mut app.audio_sender.dtx, "DTX (Suppress packets during silence)").changed();
-    changed |= ui.checkbox(&mut app.audio_sender.fec, "In-Band FEC (Packet Loss Resilience)").changed();
-    changed |= ui
-        .checkbox(&mut app.audio_sender.dual_saver_layer, "Publish Dual Saver Audio Layer (48 kbps for friends on slow Wi-Fi)")
-        .changed();
-    changed |= ui.checkbox(&mut app.audio_sender.push_to_talk, "Push-to-Talk Mode (Right Alt / V)").changed();
-
-    changed |= ui
-        .add(egui::Slider::new(&mut app.audio_sender.noise_gate_db, -80.0..=-15.0).text("Noise Gate (dB)"))
-        .changed();
-    changed |= ui
-        .add(egui::Slider::new(&mut app.audio_sender.high_pass_hz, 0.0..=180.0).text("High-Pass Rumble Filter (Hz)"))
-        .changed();
-    changed |= ui
-        .add(egui::Slider::new(&mut app.audio_sender.vad_threshold, 0.05..=0.95).text("VAD Trigger Threshold"))
-        .changed();
-    changed |= ui
-        .add(egui::Slider::new(&mut app.audio_sender.input_gain, 0.2..=3.0).text("Input Gain"))
-        .changed();
 
     if changed {
         app.media.update_audio_sender(app.audio_sender.clone());
@@ -212,229 +358,349 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
 
 fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
-    ui.heading("120fps Hardware Streaming (Sender)");
     ui.label(
-        RichText::new("Zero-transcode direct GPU capture + Media Foundation NVENC/AMF/QSV + Per-App Game Audio.")
+        RichText::new("120 FPS Hardware Streaming & P2P")
+            .size(19.0)
+            .strong()
+            .color(pal.text),
+    );
+    ui.label(
+        RichText::new("Zero-transcode GPU capture + Media Foundation NVENC/AMF/QSV + Per-App Game Audio.")
+            .size(12.0)
             .color(pal.text_dim),
     );
     ui.add_space(10.0);
 
-    // Capture source picker (Monitor vs Game Window)
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut app.capture_mode_window, false, "🖥 Full Monitor (DXGI 120Hz)");
-        ui.selectable_value(&mut app.capture_mode_window, true, "🎮 Game / App Window (+ App Audio)");
-        if ui.small_button("↻ Refresh").clicked() {
-            app.media.refresh_sources();
+    section_card(ui, "CAPTURE SOURCE", None, &pal, |ui| {
+        ui.horizontal(|ui| {
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if segmented_button(
+                        ui,
+                        "Full Monitor (DXGI)",
+                        !app.capture_mode_window,
+                        &pal,
+                    )
+                    .clicked()
+                    {
+                        app.capture_mode_window = false;
+                    }
+                    if segmented_button(
+                        ui,
+                        "Game / App Window",
+                        app.capture_mode_window,
+                        &pal,
+                    )
+                    .clicked()
+                    {
+                        app.capture_mode_window = true;
+                    }
+                });
+            });
+            if ui.small_button("↻ Refresh").clicked() {
+                app.media.refresh_sources();
+            }
+        });
+
+        if app.capture_mode_window {
+            let cur_title = app
+                .media
+                .windows
+                .iter()
+                .find(|w| Some(w.hwnd) == app.selected_window_hwnd)
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| "Select a window...".into());
+            egui::ComboBox::from_id_salt("win_src")
+                .width(420.0)
+                .selected_text(cur_title)
+                .show_ui(ui, |ui| {
+                    for w in &app.media.windows {
+                        let lbl = format!("{} ({}x{}, PID {})", w.title, w.width, w.height, w.pid);
+                        if ui
+                            .selectable_label(app.selected_window_hwnd == Some(w.hwnd), lbl)
+                            .clicked()
+                        {
+                            app.selected_window_hwnd = Some(w.hwnd);
+                        }
+                    }
+                });
+        } else {
+            let cur_mon = app
+                .media
+                .monitors
+                .get(app.selected_monitor_idx)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "Display 1".into());
+            egui::ComboBox::from_id_salt("mon_src")
+                .width(420.0)
+                .selected_text(cur_mon)
+                .show_ui(ui, |ui| {
+                    for m in &app.media.monitors {
+                        if ui
+                            .selectable_label(app.selected_monitor_idx == m.index, &m.name)
+                            .clicked()
+                        {
+                            app.selected_monitor_idx = m.index;
+                        }
+                    }
+                });
         }
     });
-    if app.capture_mode_window {
-        let cur_title = app
-            .media
-            .windows
-            .iter()
-            .find(|w| Some(w.hwnd) == app.selected_window_hwnd)
-            .map(|w| w.title.clone())
-            .unwrap_or_else(|| "Select a window...".into());
-        egui::ComboBox::from_id_salt("win_src")
-            .width(420.0)
-            .selected_text(cur_title)
-            .show_ui(ui, |ui| {
-                for w in &app.media.windows {
-                    let lbl = format!("{} ({}x{}, PID {})", w.title, w.width, w.height, w.pid);
-                    if ui.selectable_label(app.selected_window_hwnd == Some(w.hwnd), lbl).clicked() {
-                        app.selected_window_hwnd = Some(w.hwnd);
-                    }
-                }
-            });
-    } else {
-        let cur_mon = app
-            .media
-            .monitors
-            .get(app.selected_monitor_idx)
-            .map(|m| m.name.clone())
-            .unwrap_or_else(|| "Display 1".into());
-        egui::ComboBox::from_id_salt("mon_src")
-            .width(420.0)
-            .selected_text(cur_mon)
-            .show_ui(ui, |ui| {
-                for m in &app.media.monitors {
-                    if ui.selectable_label(app.selected_monitor_idx == m.index, &m.name).clicked() {
-                        app.selected_monitor_idx = m.index;
-                    }
-                }
-            });
-    }
 
     ui.add_space(10.0);
-    // Codec selection
-    ui.horizontal(|ui| {
-        ui.label("Video Codec:");
-        for codec in [
-            VideoCodec::Auto,
-            VideoCodec::Av1,
-            VideoCodec::Hevc,
-            VideoCodec::H264,
-            VideoCodec::KillaRaw,
-        ] {
-            if ui
-                .selectable_label(app.video_sender.codec == codec, codec.display_name())
-                .clicked()
-            {
-                app.video_sender.codec = codec;
-            }
-        }
-    });
+    section_card(ui, "QUALITY & CODEC", None, &pal, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Codec").size(12.0).color(pal.text_dim));
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for codec in [
+                        VideoCodec::Auto,
+                        VideoCodec::Av1,
+                        VideoCodec::Hevc,
+                        VideoCodec::H264,
+                        VideoCodec::KillaRaw,
+                    ] {
+                        if segmented_button(
+                            ui,
+                            codec.display_name(),
+                            app.video_sender.codec == codec,
+                            &pal,
+                        )
+                        .clicked()
+                        {
+                            app.video_sender.codec = codec;
+                        }
+                    }
+                });
+            });
+        });
 
-    ui.horizontal(|ui| {
-        ui.label("Resolution:");
-        for (w, h, lbl) in [
-            (1280u32, 720u32, "720p"),
-            (1920, 1080, "1080p"),
-            (2560, 1440, "1440p"),
-            (3840, 2160, "4K"),
-        ] {
-            if ui
-                .selectable_label(app.video_sender.width == w && app.video_sender.height == h, lbl)
-                .clicked()
-            {
-                app.video_sender.width = w;
-                app.video_sender.height = h;
-            }
-        }
-    });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Resolution").size(12.0).color(pal.text_dim));
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (w, h, lbl) in [
+                        (1280u32, 720u32, "720p"),
+                        (1920, 1080, "1080p"),
+                        (2560, 1440, "1440p"),
+                        (3840, 2160, "4K"),
+                    ] {
+                        if segmented_button(
+                            ui,
+                            lbl,
+                            app.video_sender.width == w && app.video_sender.height == h,
+                            &pal,
+                        )
+                        .clicked()
+                        {
+                            app.video_sender.width = w;
+                            app.video_sender.height = h;
+                        }
+                    }
+                });
+            });
+        });
 
-    ui.horizontal(|ui| {
-        ui.label("Frame Rate:");
-        for fps in [30u32, 60, 90, 120, 144] {
-            if ui
-                .selectable_label(app.video_sender.fps == fps, format!("{fps} FPS"))
-                .clicked()
-            {
-                app.video_sender.fps = fps;
-            }
-        }
-    });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Frame Rate").size(12.0).color(pal.text_dim));
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for fps in [30u32, 60, 90, 120, 144] {
+                        if segmented_button(
+                            ui,
+                            &format!("{fps}"),
+                            app.video_sender.fps == fps,
+                            &pal,
+                        )
+                        .clicked()
+                        {
+                            app.video_sender.fps = fps;
+                        }
+                    }
+                });
+            });
+        });
 
-    ui.add(
-        egui::Slider::new(&mut app.video_sender.bitrate_kbps, 2_000..=50_000)
-            .text("Video Bitrate (kbps) — HEVC/AV1 hardware compressed"),
-    );
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Home Upload Presets:").size(11.0).color(pal.text_dim));
-        for (br, lbl) in [
-            (4_000u32, "4 Mbps (5M UL)"),
-            (6_000, "6 Mbps (10M UL)"),
-            (10_000, "10 Mbps (15M UL)"),
-            (20_000, "20 Mbps (Fiber)"),
-        ] {
-            if ui
-                .selectable_label(app.video_sender.bitrate_kbps == br, lbl)
-                .clicked()
-            {
-                app.video_sender.bitrate_kbps = br;
-            }
-        }
-    });
-    ui.checkbox(&mut app.video_sender.temporal_layers, "Temporal Layering (lets viewers cap 120→60→30fps with ZERO transcode)");
-    ui.checkbox(&mut app.video_sender.simulcast_low, "Publish 480p Low Simulcast Layer for Direct P2P Viewers");
-    ui.checkbox(&mut app.video_sender.capture_app_audio, "Capture Per-App Game Audio (WASAPI Process Loopback — zero friend echo!)");
-    if app.video_sender.capture_app_audio {
         ui.add(
-            egui::Slider::new(&mut app.video_sender.app_audio_bitrate_kbps, 64..=510)
-                .text("Game Audio Opus Bitrate (kbps)"),
+            egui::Slider::new(&mut app.video_sender.bitrate_kbps, 2_000..=50_000)
+                .text("Video Bitrate (kbps)"),
         );
-    }
-
-    ui.add_space(10.0);
-    ui.separator();
-    ui.add_space(6.0);
-    ui.label(RichText::new("P2P MESH & ADAPTIVE 1x RELAY TREE (ZERO PORT FORWARDING)").strong().size(11.5).color(pal.accent));
-    let mut net_changed = false;
-    net_changed |= ui
-        .checkbox(&mut app.network_cfg.p2p_enabled, "Enable Direct P2P + 1x Streamer Relay Tree (saves VPS egress)")
-        .changed();
-    let mut mbps = (app.network_cfg.upload_budget_kbps / 1000).clamp(2, 200);
-    if ui
-        .add(egui::Slider::new(&mut mbps, 2..=200).text("My Upload Budget (Mbps)"))
-        .changed()
-    {
-        app.network_cfg.upload_budget_kbps = mbps * 1000;
-        net_changed = true;
-    }
-    net_changed |= ui
-        .checkbox(&mut app.network_cfg.allow_p2p_relay, "Allow Relaying Video for Friends (uncheck = Leaf Only / 0 Mbps relay)")
-        .changed();
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Server-Relayed Streams: ALWAYS ENABLED — limited to 480p (848x480) & 15–30 FPS (~850 kbps)")
-            .size(11.0)
-            .color(pal.warn),
-    );
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Server Relay FPS:").size(11.0).color(pal.text_dim));
-        for fps in [15u32, 20, 24, 30] {
-            if ui
-                .selectable_label(app.video_sender.server_relay_fps == fps, format!("{fps} FPS"))
-                .clicked()
-            {
-                app.video_sender.server_relay_fps = fps;
-                if app.is_streaming {
-                    if let Some(net) = &app.net {
-                        net.send_ctrl(killa_protocol::ClientMsg::StartStream {
-                            config: app.video_sender.clone(),
-                        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Upload Presets")
+                    .size(11.0)
+                    .color(pal.text_dim),
+            );
+            for (br, lbl) in [
+                (4_000u32, "4 Mbps"),
+                (6_000, "6 Mbps"),
+                (10_000, "10 Mbps"),
+                (20_000, "20 Mbps"),
+            ] {
+                let sel = app.video_sender.bitrate_kbps == br;
+                let btn = egui::Button::new(RichText::new(lbl).size(10.5).color(if sel {
+                    if pal.is_light {
+                        Color32::WHITE
+                    } else {
+                        pal.bg
                     }
+                } else {
+                    pal.text
+                }))
+                .fill(if sel { pal.accent } else { pal.panel })
+                .corner_radius(CornerRadius::same(255));
+                if ui.add(btn).clicked() {
+                    app.video_sender.bitrate_kbps = br;
                 }
             }
+        });
+
+        ui.add_space(4.0);
+        toggle_row(
+            ui,
+            "Temporal Layering",
+            Some("Lets viewers cap 120→60→30 FPS with zero transcode"),
+            &mut app.video_sender.temporal_layers,
+            &pal,
+        );
+        toggle_row(
+            ui,
+            "480p Low Simulcast Layer",
+            Some("For Direct P2P viewers on weaker connections"),
+            &mut app.video_sender.simulcast_low,
+            &pal,
+        );
+        toggle_row(
+            ui,
+            "Per-App Game Audio",
+            Some("WASAPI Process Loopback — zero friend voice echo"),
+            &mut app.video_sender.capture_app_audio,
+            &pal,
+        );
+        if app.video_sender.capture_app_audio {
+            ui.add(
+                egui::Slider::new(&mut app.video_sender.app_audio_bitrate_kbps, 64..=510)
+                    .text("Game Audio Opus Bitrate (kbps)"),
+            );
         }
     });
-    if ui
-        .add(
-            egui::Slider::new(&mut app.video_sender.server_relay_fps, 15..=30)
-                .text("Server Relay FPS Cap (applies cleanly when starting/updating stream)"),
-        )
-        .changed()
-        && app.is_streaming
-    {
-        if let Some(net) = &app.net {
-            net.send_ctrl(killa_protocol::ClientMsg::StartStream {
-                config: app.video_sender.clone(),
+
+    ui.add_space(10.0);
+    section_card(
+        ui,
+        "P2P MESH & 480P SERVER RELAY",
+        Some("Zero port forwarding · server-relayed streams stay enabled and cap at 848×480 @ 15–30 FPS (~850 kbps)."),
+        &pal,
+        |ui| {
+            let mut net_changed = false;
+            net_changed |= toggle_row(
+                ui,
+                "Direct P2P + 1x Streamer Relay Tree",
+                Some("Keeps full 1080p/120fps off your 200 GB VPS quota"),
+                &mut app.network_cfg.p2p_enabled,
+                &pal,
+            );
+            net_changed |= toggle_row(
+                ui,
+                "Allow Relaying Video for Friends",
+                Some("Uncheck for Leaf-Only mode (0 Mbps relay upload)"),
+                &mut app.network_cfg.allow_p2p_relay,
+                &pal,
+            );
+            let mut mbps = (app.network_cfg.upload_budget_kbps / 1000).clamp(2, 200);
+            if ui
+                .add(egui::Slider::new(&mut mbps, 2..=200).text("My Upload Budget (Mbps)"))
+                .changed()
+            {
+                app.network_cfg.upload_budget_kbps = mbps * 1000;
+                net_changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Server Relay FPS Cap")
+                        .size(12.0)
+                        .color(pal.text_dim),
+                );
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for fps in [15u32, 20, 24, 30] {
+                            if segmented_button(
+                                ui,
+                                &format!("{fps} FPS"),
+                                app.video_sender.server_relay_fps == fps,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                app.video_sender.server_relay_fps = fps;
+                                if app.is_streaming {
+                                    if let Some(net) = &app.net {
+                                        net.send_ctrl(killa_protocol::ClientMsg::StartStream {
+                                            config: app.video_sender.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
             });
-        }
-    }
-    if net_changed {
-        app.network_cfg.clamp();
-        if let Some(net) = &app.net {
-            *net.p2p.network.write() = app.network_cfg.clone();
-            let my_id = app.my_user_id.unwrap_or(0);
-            let local = net
-                .p2p
-                .known_endpoints
-                .get(&my_id)
-                .map(|e| e.local_addrs.clone())
-                .unwrap_or_default();
-            let pin = net
-                .p2p
-                .known_endpoints
-                .get(&my_id)
-                .map(|e| e.cert_pin)
-                .unwrap_or([0u8; 32]);
-            net.send_ctrl(killa_protocol::ClientMsg::AnnounceP2p {
-                local_addrs: local,
-                p2p_cert_pin: pin,
-                network: app.network_cfg.clone(),
-            });
-        }
-    }
+            if net_changed {
+                app.network_cfg.clamp();
+                if let Some(net) = &app.net {
+                    *net.p2p.network.write() = app.network_cfg.clone();
+                    let my_id = app.my_user_id.unwrap_or(0);
+                    let local = net
+                        .p2p
+                        .known_endpoints
+                        .get(&my_id)
+                        .map(|e| e.local_addrs.clone())
+                        .unwrap_or_default();
+                    let pin = net
+                        .p2p
+                        .known_endpoints
+                        .get(&my_id)
+                        .map(|e| e.cert_pin)
+                        .unwrap_or([0u8; 32]);
+                    net.send_ctrl(killa_protocol::ClientMsg::AnnounceP2p {
+                        local_addrs: local,
+                        p2p_cert_pin: pin,
+                        network: app.network_cfg.clone(),
+                    });
+                }
+            }
+        },
+    );
 
     ui.add_space(12.0);
     let btn = egui::Button::new(
-        RichText::new(if app.is_streaming { "⏹  STOP STREAM" } else { "🖥  START / APPLY STREAM" })
-            .strong()
-            .color(if app.is_streaming { egui::Color32::WHITE } else { pal.bg }),
+        RichText::new(if app.is_streaming {
+            "STOP STREAM"
+        } else {
+            "START / APPLY STREAM"
+        })
+        .size(13.0)
+        .strong()
+        .color(if app.is_streaming {
+            Color32::WHITE
+        } else if pal.is_light {
+            Color32::WHITE
+        } else {
+            pal.bg
+        }),
     )
-    .fill(if app.is_streaming { pal.crimson } else { pal.accent })
-    .min_size(Vec2::new(220.0, 34.0));
+    .fill(if app.is_streaming {
+        pal.crimson
+    } else {
+        pal.accent
+    })
+    .corner_radius(CornerRadius::same(10))
+    .min_size(Vec2::new(220.0, 38.0));
     if ui.add(btn).clicked() {
         app.toggle_streaming();
     }
@@ -442,9 +708,15 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
 
 fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
-    ui.heading("Per-Participant Receiver Settings");
     ui.label(
-        RichText::new("Customize EVERY friend independently: receiver-side AI noise cancellation, volume up to 300%, jitter buffer, FPS cap & decoder.")
+        RichText::new("Per-Participant Receiver Settings")
+            .size(19.0)
+            .strong()
+            .color(pal.text),
+    );
+    ui.label(
+        RichText::new("Customize every friend independently: volume up to 300%, AI noise cancellation, jitter buffer & FPS cap.")
+            .size(12.0)
             .color(pal.text_dim),
     );
     ui.add_space(10.0);
@@ -452,22 +724,39 @@ fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
     let my_id = app.my_user_id.unwrap_or(0);
     let peers: Vec<_> = app.users.iter().filter(|u| u.id != my_id).cloned().collect();
     if peers.is_empty() {
-        ui.label(RichText::new("No other participants connected right now.").color(pal.text_dim));
+        section_card(ui, "NO REMOTE PARTICIPANTS", None, &pal, |ui| {
+            ui.label(
+                RichText::new("No other participants connected right now.").color(pal.text_dim),
+            );
+        });
         return;
     }
 
     ui.horizontal_wrapped(|ui| {
         for p in &peers {
             let sel = app.selected_peer_for_settings == Some(p.id);
-            if ui
-                .selectable_label(sel, format!("{} (#{})", p.name, p.id))
-                .clicked()
-            {
-                app.selected_peer_for_settings = Some(p.id);
-            }
+            egui::Frame::new()
+                .fill(if sel { pal.accent_soft } else { pal.card })
+                .stroke(Stroke::new(
+                    1.0,
+                    if sel { pal.accent } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(255))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        draw_avatar_circle(ui, &p.name, p.accent_color, 10.0, p.speaking, &pal);
+                        if ui
+                            .selectable_label(sel, RichText::new(&p.name).size(12.0))
+                            .clicked()
+                        {
+                            app.selected_peer_for_settings = Some(p.id);
+                        }
+                    });
+                });
         }
     });
-    ui.separator();
+    ui.add_space(10.0);
 
     let target_id = app.selected_peer_for_settings.unwrap_or(peers[0].id);
     app.selected_peer_for_settings = Some(target_id);
@@ -477,10 +766,14 @@ fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
 
     ui.label(
         RichText::new(format!(
-            "{} — Sender sends {} kbps {} · GPU: {}",
+            "{} — Sends {} kbps {} · GPU: {}",
             peer.name,
             peer.audio_config.bitrate_kbps,
-            if peer.audio_config.stereo { "Stereo" } else { "Mono" },
+            if peer.audio_config.stereo {
+                "Stereo"
+            } else {
+                "Mono"
+            },
             peer.hw_caps.gpu_name
         ))
         .size(11.5)
@@ -490,48 +783,119 @@ fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
 
     let mut acfg = app.audio_rx_cfgs.get(&target_id).cloned().unwrap_or_default();
     let mut a_changed = false;
-    ui.label(RichText::new("AUDIO (RECEIVER-SIDE DSP)").strong().size(11.5));
-    a_changed |= ui.add(egui::Slider::new(&mut acfg.volume, 0.0..=3.0).text("Volume (0–300%)")).changed();
-    a_changed |= ui.checkbox(&mut acfg.muted, "Mute Participant Locally").changed();
-    ui.horizontal(|ui| {
-        ui.label("Local Noise Cancellation:");
-        for mode in [DenoiseMode::Off, DenoiseMode::Rnnoise, DenoiseMode::KillaUltra] {
-            if ui.selectable_label(acfg.denoise == mode, mode.label()).clicked() {
-                acfg.denoise = mode;
-                a_changed = true;
-            }
-        }
+    section_card(ui, "RECEIVER AUDIO DSP", None, &pal, |ui| {
+        a_changed |= ui
+            .add(egui::Slider::new(&mut acfg.volume, 0.0..=3.0).text("Volume (0–300%)"))
+            .changed();
+        a_changed |= toggle_row(ui, "Mute Participant Locally", None, &mut acfg.muted, &pal);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Local Noise Cancellation")
+                    .size(12.0)
+                    .color(pal.text_dim),
+            );
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for mode in [DenoiseMode::Off, DenoiseMode::Rnnoise, DenoiseMode::KillaUltra] {
+                        if segmented_button(ui, mode.label(), acfg.denoise == mode, &pal).clicked() {
+                            acfg.denoise = mode;
+                            a_changed = true;
+                        }
+                    }
+                });
+            });
+        });
+        a_changed |= ui
+            .add(
+                egui::Slider::new(&mut acfg.noise_gate_db, -80.0..=-15.0)
+                    .text("Receiver Noise Gate (dB)"),
+            )
+            .changed();
+        a_changed |= ui
+            .add(
+                egui::Slider::new(&mut acfg.high_pass_hz, 0.0..=180.0)
+                    .text("Receiver High-Pass (Hz)"),
+            )
+            .changed();
+        a_changed |= toggle_row(
+            ui,
+            "Receiver Voice Compressor / Leveler",
+            None,
+            &mut acfg.compressor,
+            &pal,
+        );
+        a_changed |= toggle_row(ui, "Mono Downmix", None, &mut acfg.mono_downmix, &pal);
+        a_changed |= ui
+            .add(egui::Slider::new(&mut acfg.pan, -1.0..=1.0).text("Stereo Pan (L ↔ R)"))
+            .changed();
+        a_changed |= ui
+            .add(egui::Slider::new(&mut acfg.jitter_ms, 5..=120).text("Audio Jitter Buffer (ms)"))
+            .changed();
+        a_changed |= toggle_row(
+            ui,
+            "Request 48 kbps Saver Layer",
+            Some("Only applies if sender publishes dual audio"),
+            &mut acfg.request_saver_layer,
+            &pal,
+        );
     });
-    a_changed |= ui.add(egui::Slider::new(&mut acfg.noise_gate_db, -80.0..=-15.0).text("Receiver Noise Gate (dB)")).changed();
-    a_changed |= ui.add(egui::Slider::new(&mut acfg.high_pass_hz, 0.0..=180.0).text("Receiver High-Pass (Hz)")).changed();
-    a_changed |= ui.checkbox(&mut acfg.compressor, "Receiver Voice Compressor / Leveler").changed();
-    a_changed |= ui.checkbox(&mut acfg.mono_downmix, "Mono Downmix").changed();
-    a_changed |= ui.add(egui::Slider::new(&mut acfg.pan, -1.0..=1.0).text("Stereo Pan (L ↔ R)")).changed();
-    a_changed |= ui.add(egui::Slider::new(&mut acfg.jitter_ms, 5..=120).text("Audio Jitter Buffer (ms)")).changed();
-    a_changed |= ui.checkbox(&mut acfg.request_saver_layer, "Request 48 kbps Saver Layer (if sender publishes dual)").changed();
     if a_changed {
         app.update_audio_rx(target_id, acfg);
     }
 
-    ui.add_space(12.0);
-    ui.separator();
+    ui.add_space(10.0);
     let mut vcfg = app.video_rx_cfgs.get(&target_id).cloned().unwrap_or_default();
     let mut v_changed = false;
-    ui.label(RichText::new("VIDEO STREAM (RECEIVER-SIDE)").strong().size(11.5));
-    ui.horizontal(|ui| {
-        ui.label("Max FPS (SFU Temporal Cap):");
-        for fps in [30u32, 60, 90, 120, 144] {
-            if ui.selectable_label(vcfg.max_fps == fps, format!("{fps} fps")).clicked() {
-                vcfg.max_fps = fps;
-                v_changed = true;
-            }
-        }
+    section_card(ui, "RECEIVER VIDEO STREAM", None, &pal, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Max FPS (SFU Temporal Cap)")
+                    .size(12.0)
+                    .color(pal.text_dim),
+            );
+            segmented_pill_frame(&pal).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for fps in [30u32, 60, 90, 120, 144] {
+                        if segmented_button(ui, &format!("{fps}"), vcfg.max_fps == fps, &pal)
+                            .clicked()
+                        {
+                            vcfg.max_fps = fps;
+                            v_changed = true;
+                        }
+                    }
+                });
+            });
+        });
+        v_changed |= toggle_row(
+            ui,
+            "Prefer Low Simulcast Layer",
+            Some("Saver stream tier"),
+            &mut vcfg.prefer_low_layer,
+            &pal,
+        );
+        v_changed |= toggle_row(
+            ui,
+            "Prefer Hardware Decoder",
+            Some("NVDEC / AMF / QSV"),
+            &mut vcfg.prefer_hw_decode,
+            &pal,
+        );
+        v_changed |= ui
+            .add(
+                egui::Slider::new(&mut vcfg.volume, 0.0..=3.0).text("Stream Game Audio Volume"),
+            )
+            .changed();
+        v_changed |= toggle_row(ui, "Mute Stream Game Audio", None, &mut vcfg.muted, &pal);
+        v_changed |= toggle_row(
+            ui,
+            "Pause Stream Video",
+            Some("Saves VPS egress when you only need audio"),
+            &mut vcfg.paused,
+            &pal,
+        );
     });
-    v_changed |= ui.checkbox(&mut vcfg.prefer_low_layer, "Prefer Low Simulcast Layer (720p30 Saver)").changed();
-    v_changed |= ui.checkbox(&mut vcfg.prefer_hw_decode, "Prefer Hardware Decoder (NVDEC/AMF/QSV)").changed();
-    v_changed |= ui.add(egui::Slider::new(&mut vcfg.volume, 0.0..=3.0).text("Stream Game Audio Volume")).changed();
-    v_changed |= ui.checkbox(&mut vcfg.muted, "Mute Stream Game Audio").changed();
-    v_changed |= ui.checkbox(&mut vcfg.paused, "Pause Stream Video (saves VPS egress)").changed();
     if v_changed {
         app.update_video_rx(target_id, vcfg);
     }
@@ -539,182 +903,296 @@ fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
 
 fn show_hardware(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
-    ui.heading("Hardware GPU & Codec Auto-Discovery");
     ui.label(
-        RichText::new(format!(
-            "Detected GPU: {} ({}) · Best HW Encode: {}",
-            app.media.hw_caps.gpu_name,
-            app.media.hw_caps.adapter_vendor,
-            app.media.hw_caps.best_encode_codec().display_name()
-        ))
-        .color(pal.accent),
+        RichText::new("GPU & Codec Auto-Discovery")
+            .size(19.0)
+            .strong()
+            .color(pal.text),
     );
-    ui.add_space(10.0);
+    ui.add_space(8.0);
 
-    egui::Grid::new("hw_table")
-        .striped(true)
-        .spacing(Vec2::new(18.0, 8.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new("CODEC").strong());
-            ui.label(RichText::new("HW ENC").strong());
-            ui.label(RichText::new("HW DEC").strong());
-            ui.label(RichText::new("ENCODER").strong());
-            ui.label(RichText::new("DECODER").strong());
-            ui.end_row();
-
-            for c in &app.media.hw_caps.codecs {
-                ui.label(RichText::new(c.codec.display_name()).strong());
-                ui.label(
-                    RichText::new(if c.hw_encode { "YES" } else { "NO" })
-                        .color(if c.hw_encode { pal.accent } else { pal.text_dim }),
-                );
-                ui.label(
-                    RichText::new(if c.hw_decode { "YES" } else { "NO" })
-                        .color(if c.hw_decode { pal.accent } else { pal.text_dim }),
-                );
-                ui.label(c.encoder_name.as_deref().unwrap_or("—"));
-                ui.label(c.decoder_name.as_deref().unwrap_or("—"));
-                ui.end_row();
-            }
+    section_card(ui, "DETECTED HARDWARE", None, &pal, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(&app.media.hw_caps.gpu_name)
+                    .size(15.0)
+                    .strong()
+                    .color(pal.text),
+            );
+            pill_badge(ui, &app.media.hw_caps.adapter_vendor, pal.panel, pal.text_dim);
+            pill_badge(
+                ui,
+                &format!(
+                    "Best Encode: {}",
+                    app.media.hw_caps.best_encode_codec().display_name()
+                ),
+                pal.accent_soft,
+                pal.accent,
+            );
         });
+    });
+
+    ui.add_space(10.0);
+    section_card(ui, "CODEC MATRIX", None, &pal, |ui| {
+        egui::Grid::new("hw_table")
+            .striped(true)
+            .spacing(Vec2::new(22.0, 10.0))
+            .show(ui, |ui| {
+                ui.label(RichText::new("CODEC").size(10.5).strong().color(pal.text_dim));
+                ui.label(RichText::new("HW ENC").size(10.5).strong().color(pal.text_dim));
+                ui.label(RichText::new("HW DEC").size(10.5).strong().color(pal.text_dim));
+                ui.label(RichText::new("ENCODER").size(10.5).strong().color(pal.text_dim));
+                ui.label(RichText::new("DECODER").size(10.5).strong().color(pal.text_dim));
+                ui.end_row();
+
+                for c in &app.media.hw_caps.codecs {
+                    ui.label(RichText::new(c.codec.display_name()).strong().size(12.5));
+                    pill_badge(
+                        ui,
+                        if c.hw_encode { "YES" } else { "NO" },
+                        if c.hw_encode { pal.accent_soft } else { pal.panel },
+                        if c.hw_encode { pal.accent } else { pal.text_dim },
+                    );
+                    pill_badge(
+                        ui,
+                        if c.hw_decode { "YES" } else { "NO" },
+                        if c.hw_decode { pal.accent_soft } else { pal.panel },
+                        if c.hw_decode { pal.accent } else { pal.text_dim },
+                    );
+                    ui.label(
+                        RichText::new(c.encoder_name.as_deref().unwrap_or("—"))
+                            .size(11.5)
+                            .color(pal.text_dim),
+                    );
+                    ui.label(
+                        RichText::new(c.decoder_name.as_deref().unwrap_or("—"))
+                            .size(11.5)
+                            .color(pal.text_dim),
+                    );
+                    ui.end_row();
+                }
+            });
+    });
 }
 
 fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
-    ui.heading("End-to-End Encryption (E2EE) & Killa Theme");
-    ui.add_space(8.0);
-    ui.checkbox(
-        &mut app.e2ee_enabled,
-        "🔒 Enable E2EE for Voice, 120fps Video & Chat (X25519 + HKDF-SHA256 + ChaCha20-Poly1305)",
-    );
     ui.label(
-        RichText::new("Your VPS SFU only sees the 24-byte routing header — zero plaintext media or chat!")
-            .size(11.5)
-            .color(pal.text_dim),
+        RichText::new("Security, Appearance & Updates")
+            .size(19.0)
+            .strong()
+            .color(pal.text),
     );
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(format!("Your Safety Key   : {}", app.identity_keys.safety_fingerprint()))
-            .monospace()
-            .color(pal.accent),
-    );
-    if let Some(rc) = &app.room_cipher {
-        ui.label(
-            RichText::new(format!(
-                "Room Cipher Epoch : #{} ({})",
-                rc.epoch(),
-                rc.fingerprint()
-            ))
-            .monospace(),
-        );
-    }
+    ui.add_space(10.0);
 
-    ui.add_space(16.0);
-    ui.separator();
-    ui.add_space(10.0);
-    ui.label(RichText::new("KILLA THEME PRESET").strong().size(11.5));
-    ui.horizontal(|ui| {
-        for preset in [
-            ThemePreset::KillaKiwiDark,
-            ThemePreset::KillaDryLight,
-            ThemePreset::KillaEnergy,
-        ] {
-            let sel = app.theme == preset;
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(preset_label(preset))
-                            .strong()
-                            .color(if sel { pal.bg } else { pal.text }),
-                    )
-                    .fill(if sel { pal.accent } else { pal.card }),
-                )
-                .clicked()
-            {
-                app.set_theme(preset, ui.ctx());
-            }
-        }
-    });
-    ui.add_space(12.0);
-    ui.label(
-        RichText::new("Global Hotkeys: Ctrl+Shift+M (Mute) · Ctrl+Shift+D (Deafen) · Ctrl+Shift+C (Save 30s Clip)")
-            .size(11.0)
-            .color(pal.text_dim),
-    );
-    ui.add_space(16.0);
-    ui.separator();
-    ui.add_space(10.0);
-    ui.label(RichText::new("AUTO-UPDATER (GITHUB RELEASES)").strong().size(11.5).color(pal.accent));
-    ui.label(
-        RichText::new(format!("Installed version: v{}", crate::updater::CURRENT_VERSION))
-            .size(11.5)
-            .color(pal.text_dim),
-    );
-    ui.horizontal(|ui| {
-        ui.label("GitHub Repo:");
-        if ui
-            .add(
-                egui::TextEdit::singleline(&mut app.update_repo)
-                    .desired_width(240.0)
-                    .hint_text("owner/repo"),
-            )
-            .changed()
-        {
-            app.save_prefs();
-        }
-        if ui.button("↻ Check for Updates").clicked() {
-            app.trigger_manual_update_check();
-        }
-    });
-    match app.updater.state() {
-        crate::updater::UpdateState::Checking => {
-            ui.label(RichText::new("Checking GitHub Releases...").size(11.0).color(pal.text_dim));
-        }
-        crate::updater::UpdateState::UpToDate(v) => {
-            ui.label(RichText::new(format!("✓ Up to date (v{v})")).size(11.0).color(pal.accent));
-        }
-        crate::updater::UpdateState::Available(rel) => {
-            ui.horizontal(|ui| {
+    section_card(ui, "END-TO-END ENCRYPTION (E2EE)", None, &pal, |ui| {
+        toggle_row(
+            ui,
+            "Encrypt Voice, 120 FPS Video & Chat",
+            Some("X25519 + HKDF-SHA256 + ChaCha20-Poly1305 — VPS only sees a 24-byte routing header"),
+            &mut app.e2ee_enabled,
+            &pal,
+        );
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(pal.bg)
+            .stroke(Stroke::new(1.0, pal.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
+            .show(ui, |ui| {
                 ui.label(
-                    RichText::new(format!("Update v{} ready!", rel.version))
-                        .size(11.5)
-                        .strong()
-                        .color(pal.accent),
+                    RichText::new(format!(
+                        "Safety Key  : {}",
+                        app.identity_keys.safety_fingerprint()
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(pal.accent),
                 );
-                if ui.button("Download & Restart").clicked() {
-                    app.updater.install_and_restart(rel);
+                if let Some(rc) = &app.room_cipher {
+                    ui.label(
+                        RichText::new(format!(
+                            "Room Epoch  : #{} ({})",
+                            rc.epoch(),
+                            rc.fingerprint()
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(pal.text_dim),
+                    );
                 }
             });
-        }
-        crate::updater::UpdateState::Error(e) => {
-            ui.label(RichText::new(format!("Update check error: {e}")).size(11.0).color(pal.crimson));
-            let releases_url = format!(
-                "https://github.com/{}/releases/latest",
-                app.effective_update_repo()
-            );
-            ui.hyperlink_to(
-                RichText::new("🌐 Open GitHub Releases").size(11.0).color(pal.accent),
-                releases_url,
-            );
-        }
-        _ => {}
-    }
-
-    ui.add_space(10.0);
-    ui.horizontal(|ui| {
-        let log_str = app.log_file_path.display().to_string();
-        ui.label(RichText::new(format!("Debug Log: {log_str}")).monospace().size(10.0).color(pal.text_dim));
-        if ui.small_button("Copy Path").clicked() {
-            ui.ctx().copy_text(log_str);
-            app.push_toast("Copied debug log path!");
-        }
     });
 
-    ui.add_space(14.0);
+    ui.add_space(10.0);
+    // Theme swatch cards
+    section_card(
+        ui,
+        "APPEARANCE & THEME",
+        Some("Global hotkeys: Ctrl+Shift+M (Mute) · Ctrl+Shift+D (Deafen) · Ctrl+Shift+C (30s Clip)"),
+        &pal,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for preset in [
+                    ThemePreset::KillaKiwiDark,
+                    ThemePreset::KillaDryLight,
+                    ThemePreset::KillaEnergy,
+                ] {
+                    let swatch = KillaPalette::for_preset(preset);
+                    let sel = app.theme == preset;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(178.0, 62.0), Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(
+                        rect,
+                        CornerRadius::same(10),
+                        if sel { pal.accent_soft } else { pal.panel },
+                    );
+                    p.rect_stroke(
+                        rect,
+                        CornerRadius::same(10),
+                        Stroke::new(
+                            if sel { 1.8 } else { 1.0 },
+                            if sel { pal.accent } else { pal.border },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                    // Mini color swatch dots
+                    let dots = [swatch.bg, swatch.panel, swatch.accent, swatch.crimson];
+                    for (i, col) in dots.iter().enumerate() {
+                        let cx = rect.left() + 18.0 + i as f32 * 18.0;
+                        let cy = rect.top() + 20.0;
+                        p.circle_filled(egui::Pos2::new(cx, cy), 6.5, *col);
+                        p.circle_stroke(
+                            egui::Pos2::new(cx, cy),
+                            6.5,
+                            Stroke::new(0.8, Color32::from_white_alpha(40)),
+                        );
+                    }
+                    p.text(
+                        egui::Pos2::new(rect.left() + 12.0, rect.bottom() - 16.0),
+                        egui::Align2::LEFT_CENTER,
+                        preset_label(preset),
+                        egui::FontId::proportional(12.0),
+                        if sel { pal.accent } else { pal.text },
+                    );
+                    if resp.clicked() {
+                        app.set_theme(preset, ui.ctx());
+                    }
+                }
+            });
+        },
+    );
+
+    ui.add_space(10.0);
+    // Auto-updater & debug log
+    section_card(ui, "AUTO-UPDATER & DIAGNOSTICS", None, &pal, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Installed: v{}", crate::updater::CURRENT_VERSION))
+                    .monospace()
+                    .size(11.5)
+                    .color(pal.text),
+            );
+            ui.label(RichText::new("Repo:").size(11.5).color(pal.text_dim));
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut app.update_repo)
+                        .desired_width(210.0)
+                        .hint_text("owner/repo"),
+                )
+                .changed()
+            {
+                app.save_prefs();
+            }
+            let chk_btn = egui::Button::new(
+                RichText::new("↻ Check for Updates")
+                    .size(11.5)
+                    .strong()
+                    .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
+            )
+            .fill(pal.accent)
+            .corner_radius(CornerRadius::same(8));
+            if ui.add(chk_btn).clicked() {
+                app.trigger_manual_update_check();
+            }
+        });
+
+        match app.updater.state() {
+            crate::updater::UpdateState::Checking => {
+                ui.label(
+                    RichText::new("Checking GitHub Releases...")
+                        .size(11.0)
+                        .color(pal.text_dim),
+                );
+            }
+            crate::updater::UpdateState::UpToDate(v) => {
+                ui.label(
+                    RichText::new(format!("✓ Up to date (v{v})"))
+                        .size(11.0)
+                        .color(pal.accent),
+                );
+            }
+            crate::updater::UpdateState::Available(rel) => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Update v{} ready!", rel.version))
+                            .size(11.5)
+                            .strong()
+                            .color(pal.accent),
+                    );
+                    if ui.button("Download & Restart").clicked() {
+                        app.updater.install_and_restart(rel);
+                    }
+                });
+            }
+            crate::updater::UpdateState::Error(e) => {
+                ui.label(
+                    RichText::new(format!("Update check error: {e}"))
+                        .size(11.0)
+                        .color(pal.crimson),
+                );
+                let releases_url = format!(
+                    "https://github.com/{}/releases/latest",
+                    app.effective_update_repo()
+                );
+                ui.hyperlink_to(
+                    RichText::new("Open GitHub Releases")
+                        .size(11.0)
+                        .color(pal.accent),
+                    releases_url,
+                );
+            }
+            _ => {}
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let log_str = app.log_file_path.display().to_string();
+            ui.label(
+                RichText::new(format!("Log: {log_str}"))
+                    .monospace()
+                    .size(10.0)
+                    .color(pal.text_dim),
+            );
+            if ui.small_button("Copy Path").clicked() {
+                ui.ctx().copy_text(log_str);
+                app.push_toast("Copied debug log path!");
+            }
+        });
+    });
+
+    ui.add_space(12.0);
     if ui
         .add(
-            egui::Button::new(RichText::new("Disconnect from Server").color(egui::Color32::WHITE))
-                .fill(pal.crimson),
+            egui::Button::new(
+                RichText::new("Disconnect from Server")
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(pal.crimson)
+            .corner_radius(CornerRadius::same(10))
+            .min_size(Vec2::new(200.0, 36.0)),
         )
         .clicked()
     {
