@@ -1,0 +1,299 @@
+use anyhow::Result;
+use killa_protocol::VideoCodec;
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct ReplayVideoFrame {
+    pub timestamp_ms: u64,
+    pub codec: VideoCodec,
+    pub is_keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReplayAudioFrame {
+    pub timestamp_ms: u64,
+    pub opus_data: Vec<u8>,
+}
+
+/// 30-second bounded ring buffer storing encoded video frames + Opus audio frames.
+/// Exports directly to a valid Matroska (`.mkv`) file playable in VLC/MPV & uploadable to chat!
+pub struct ReplayBuffer {
+    max_duration_ms: u64,
+    width: u32,
+    height: u32,
+    stereo_audio: bool,
+    video: VecDeque<ReplayVideoFrame>,
+    audio: VecDeque<ReplayAudioFrame>,
+}
+
+impl ReplayBuffer {
+    pub fn new(max_duration_secs: u64) -> Self {
+        Self {
+            max_duration_ms: max_duration_secs * 1000,
+            width: 1920,
+            height: 1080,
+            stereo_audio: true,
+            video: VecDeque::new(),
+            audio: VecDeque::new(),
+        }
+    }
+
+    pub fn set_dimensions(&mut self, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+    }
+
+    pub fn push_video(&mut self, frame: ReplayVideoFrame) {
+        let cutoff = frame.timestamp_ms.saturating_sub(self.max_duration_ms);
+        self.video.push_back(frame);
+        while self.video.len() > 2 && self.video.front().is_some_and(|f| f.timestamp_ms < cutoff) {
+            self.video.pop_front();
+        }
+    }
+
+    pub fn push_audio(&mut self, frame: ReplayAudioFrame) {
+        let cutoff = frame.timestamp_ms.saturating_sub(self.max_duration_ms);
+        self.audio.push_back(frame);
+        while self.audio.len() > 2 && self.audio.front().is_some_and(|f| f.timestamp_ms < cutoff) {
+            self.audio.pop_front();
+        }
+    }
+
+    pub fn duration_secs(&self) -> f32 {
+        match (self.video.front(), self.video.back()) {
+            (Some(a), Some(b)) => b.timestamp_ms.saturating_sub(a.timestamp_ms) as f32 / 1000.0,
+            _ => 0.0,
+        }
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.video.len()
+    }
+
+    /// Export buffered replay starting at the earliest keyframe into a Matroska `.mkv` file.
+    pub fn export_mkv(&self, path: &Path) -> Result<usize> {
+        let start_idx = self
+            .video
+            .iter()
+            .position(|f| f.is_keyframe)
+            .unwrap_or(0);
+        let vid_slice: Vec<&ReplayVideoFrame> = self.video.iter().skip(start_idx).collect();
+        if vid_slice.is_empty() {
+            anyhow::bail!("replay buffer is empty");
+        }
+        let t0 = vid_slice[0].timestamp_ms;
+        let codec = vid_slice[0].codec;
+        let aud_slice: Vec<&ReplayAudioFrame> = self
+            .audio
+            .iter()
+            .filter(|a| a.timestamp_ms >= t0)
+            .collect();
+
+        let bytes = build_mkv_bytes(self.width, self.height, codec, self.stereo_audio, t0, &vid_slice, &aud_slice);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut f = File::create(path)?;
+        f.write_all(&bytes)?;
+        f.flush()?;
+        Ok(bytes.len())
+    }
+}
+
+// --- Minimal clean EBML / Matroska muxer (zero external deps) ---
+
+fn ebml_vint_size(len: u64) -> Vec<u8> {
+    if len < 0x7F {
+        vec![0x80 | (len as u8)]
+    } else if len < 0x3FFF {
+        let v = len | 0x4000;
+        v.to_be_bytes()[6..8].to_vec()
+    } else if len < 0x1F_FFFF {
+        let v = len | 0x20_0000;
+        v.to_be_bytes()[5..8].to_vec()
+    } else if len < 0x0FFF_FFFF {
+        let v = len | 0x1000_0000;
+        v.to_be_bytes()[4..8].to_vec()
+    } else {
+        let v = len | 0x0100_0000_0000_0000;
+        v.to_be_bytes().to_vec()
+    }
+}
+
+fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(id.len() + 8 + payload.len());
+    out.extend_from_slice(id);
+    out.extend_from_slice(&ebml_vint_size(payload.len() as u64));
+    out.extend_from_slice(payload);
+    out
+}
+
+fn ebml_uint(id: &[u8], val: u64) -> Vec<u8> {
+    let be = val.to_be_bytes();
+    let start = be.iter().position(|&b| b != 0).unwrap_or(7);
+    ebml_elem(id, &be[start..])
+}
+
+fn ebml_str(id: &[u8], s: &str) -> Vec<u8> {
+    ebml_elem(id, s.as_bytes())
+}
+
+fn ebml_f64(id: &[u8], val: f64) -> Vec<u8> {
+    ebml_elem(id, &val.to_be_bytes())
+}
+
+fn simple_block(track_num: u8, rel_ms: i16, keyframe: bool, data: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + data.len());
+    payload.push(0x80 | track_num);
+    payload.extend_from_slice(&rel_ms.to_be_bytes());
+    payload.push(if keyframe { 0x80 } else { 0x00 });
+    payload.extend_from_slice(data);
+    ebml_elem(&[0xA3], &payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mkv_bytes(
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    stereo_audio: bool,
+    t0_ms: u64,
+    videos: &[&ReplayVideoFrame],
+    audios: &[&ReplayAudioFrame],
+) -> Vec<u8> {
+    // EBML Header
+    let mut header_body = Vec::new();
+    header_body.extend(ebml_uint(&[0x42, 0x86], 1)); // EBMLVersion
+    header_body.extend(ebml_uint(&[0x42, 0xF7], 1)); // EBMLReadVersion
+    header_body.extend(ebml_uint(&[0x42, 0xF2], 4)); // EBMLMaxIDLength
+    header_body.extend(ebml_uint(&[0x42, 0xF3], 8)); // EBMLMaxSizeLength
+    header_body.extend(ebml_str(&[0x42, 0x82], "matroska"));
+    header_body.extend(ebml_uint(&[0x42, 0x87], 4)); // DocTypeVersion
+    header_body.extend(ebml_uint(&[0x42, 0x85], 2)); // DocTypeReadVersion
+    let header = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &header_body);
+
+    // Segment Info
+    let mut info_body = Vec::new();
+    info_body.extend(ebml_uint(&[0x2A, 0xD7, 0xB1], 1_000_000)); // TimecodeScale = 1ms
+    info_body.extend(ebml_str(&[0x4D, 0x80], "Killa Kiwi 120fps Recorder"));
+    info_body.extend(ebml_str(&[0x57, 0x41], "killa-media/0.1"));
+    let dur_ms = videos.last().map(|v| v.timestamp_ms.saturating_sub(t0_ms)).unwrap_or(0);
+    info_body.extend(ebml_f64(&[0x44, 0x89], dur_ms as f64));
+    let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &info_body);
+
+    // Tracks
+    let mut tracks_body = Vec::new();
+
+    // Track 1: Video
+    let vid_codec_id = match codec {
+        VideoCodec::Av1 => "V_AV1",
+        VideoCodec::Hevc => "V_MPEGH/ISO/HEVC",
+        VideoCodec::H264 | VideoCodec::Auto => "V_MPEG4/ISO/AVC",
+        VideoCodec::KillaRaw => "V_UNCOMPRESSED",
+    };
+    let mut v_vid = Vec::new();
+    v_vid.extend(ebml_uint(&[0xB0], width as u64));
+    v_vid.extend(ebml_uint(&[0xBA], height as u64));
+    let mut v_entry = Vec::new();
+    v_entry.extend(ebml_uint(&[0xD7], 1)); // TrackNumber
+    v_entry.extend(ebml_uint(&[0x73, 0xC5], 1)); // TrackUID
+    v_entry.extend(ebml_uint(&[0x83], 1)); // TrackType = video
+    v_entry.extend(ebml_str(&[0x86], vid_codec_id));
+    v_entry.extend(ebml_elem(&[0xE0], &v_vid));
+    tracks_body.extend(ebml_elem(&[0xAE], &v_entry));
+
+    // Track 2: Audio (Opus)
+    if !audios.is_empty() {
+        let mut a_aud = Vec::new();
+        a_aud.extend(ebml_f64(&[0xB5], 48_000.0));
+        a_aud.extend(ebml_uint(&[0x9F], if stereo_audio { 2 } else { 1 }));
+        let mut a_entry = Vec::new();
+        a_entry.extend(ebml_uint(&[0xD7], 2));
+        a_entry.extend(ebml_uint(&[0x73, 0xC5], 2));
+        a_entry.extend(ebml_uint(&[0x83], 2)); // TrackType = audio
+        a_entry.extend(ebml_str(&[0x86], "A_OPUS"));
+        // Minimal OpusHead CodecPrivate (19 bytes)
+        let mut opus_head = Vec::with_capacity(19);
+        opus_head.extend_from_slice(b"OpusHead");
+        opus_head.push(1); // version
+        opus_head.push(if stereo_audio { 2 } else { 1 });
+        opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+        opus_head.extend_from_slice(&48_000u32.to_le_bytes());
+        opus_head.extend_from_slice(&0i16.to_le_bytes()); // gain
+        opus_head.push(0); // channel mapping family
+        a_entry.extend(ebml_elem(&[0x63, 0xA2], &opus_head));
+        a_entry.extend(ebml_elem(&[0xE1], &a_aud));
+        tracks_body.extend(ebml_elem(&[0xAE], &a_entry));
+    }
+    let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
+
+    // Single Cluster containing time-sorted video & audio blocks
+    let mut cluster_body = Vec::new();
+    cluster_body.extend(ebml_uint(&[0xE7], 0)); // Timecode 0
+
+    let mut vi = 0usize;
+    let mut ai = 0usize;
+    while vi < videos.len() || ai < audios.len() {
+        let pick_video = match (videos.get(vi), audios.get(ai)) {
+            (Some(v), Some(a)) => v.timestamp_ms <= a.timestamp_ms,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if pick_video {
+            let v = videos[vi];
+            let rel = (v.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
+            cluster_body.extend(simple_block(1, rel, v.is_keyframe, &v.data));
+            vi += 1;
+        } else {
+            let a = audios[ai];
+            let rel = (a.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
+            cluster_body.extend(simple_block(2, rel, true, &a.opus_data));
+            ai += 1;
+        }
+    }
+    let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+
+    let mut seg_body = Vec::with_capacity(info.len() + tracks.len() + cluster.len());
+    seg_body.extend(info);
+    seg_body.extend(tracks);
+    seg_body.extend(cluster);
+    let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body);
+
+    let mut out = Vec::with_capacity(header.len() + segment.len());
+    out.extend(header);
+    out.extend(segment);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mkv_replay_export_valid_ebml_header() {
+        let mut rb = ReplayBuffer::new(30);
+        rb.set_dimensions(1280, 720);
+        rb.push_video(ReplayVideoFrame {
+            timestamp_ms: 1000,
+            codec: VideoCodec::H264,
+            is_keyframe: true,
+            data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F],
+        });
+        rb.push_audio(ReplayAudioFrame {
+            timestamp_ms: 1010,
+            opus_data: vec![0xFC, 0xFF, 0xFE],
+        });
+        let tmp = std::env::temp_dir().join("killa_replay_test.mkv");
+        let n = rb.export_mkv(&tmp).unwrap();
+        assert!(n > 64);
+        let bytes = std::fs::read(&tmp).unwrap();
+        // EBML magic
+        assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

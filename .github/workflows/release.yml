@@ -1,0 +1,60 @@
+name: Release Killa Kiwi
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-client:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build killa-client.exe (release)
+        run: cargo build --release -p killa-client
+      - name: Copy binary
+        run: cp target/release/killa-client.exe killa-client.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: killa-client-windows
+          path: killa-client.exe
+
+  build-linux-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+      - name: Build killa-server (static musl)
+        run: cargo build --release --target x86_64-unknown-linux-musl -p killa-server
+      - name: Copy binary
+        run: cp target/x86_64-unknown-linux-musl/release/killa-server killa-server-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: killa-server-linux
+          path: killa-server-linux-x86_64
+
+  publish-release:
+    needs: [build-windows-client, build-linux-server]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            killa-client.exe
+            killa-server-linux-x86_64

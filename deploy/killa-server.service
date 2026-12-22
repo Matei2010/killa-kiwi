@@ -1,0 +1,20 @@
+[Unit]
+Description=Killa Kiwi 120fps Zero-Transcode QUIC SFU & Chat Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=killa
+Group=killa
+WorkingDirectory=/var/lib/killa-kiwi
+ExecStart=/usr/local/bin/killa-server --bind 0.0.0.0:7777 --public-host YOUR_VPS_IP --data-dir /var/lib/killa-kiwi --max-upload-mb 100
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/killa-kiwi
+
+[Install]
+WantedBy=multi-user.target

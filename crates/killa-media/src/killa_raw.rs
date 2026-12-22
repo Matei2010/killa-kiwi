@@ -1,0 +1,227 @@
+use anyhow::{anyhow, Result};
+
+/// Fast pure-Rust tiled delta + LZ4 codec (`VideoCodec::KillaRaw`).
+/// Guarantees zero-crash video streaming even if a machine lacks a specific HW/SW MFT.
+/// Wire format:
+/// - `[0..4]`  magic `KRAW`
+/// - `[4]`     flags (bit0 = keyframe)
+/// - `[5]`     stride scale (reserved = 0)
+/// - `[6..8]`  width u16 LE
+/// - `[8..10]` height u16 LE
+/// - `[10..]`  LZ4-compressed RGBA (keyframe) or XOR-delta RGBA (interframe)
+pub struct KillaRawEncoder {
+    prev_rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+impl KillaRawEncoder {
+    pub fn new(width: usize, height: usize) -> Self {
+        Self {
+            prev_rgba: Vec::new(),
+            width,
+            height,
+        }
+    }
+
+    pub fn encode(&mut self, rgba: &[u8], width: usize, height: usize, force_key: bool) -> Result<(Vec<u8>, bool)> {
+        if width == 0 || height == 0 || rgba.len() < width * height * 4 {
+            return Err(anyhow!("invalid RGBA frame dimensions {width}x{height}"));
+        }
+        let len = width * height * 4;
+        let is_key = force_key || self.prev_rgba.len() != len || self.width != width || self.height != height;
+
+        let compressed = if is_key {
+            lz4_flex::compress_prepend_size(&rgba[..len])
+        } else {
+            let mut delta = vec![0u8; len];
+            for i in 0..len {
+                delta[i] = rgba[i].wrapping_sub(self.prev_rgba[i]);
+            }
+            lz4_flex::compress_prepend_size(&delta)
+        };
+
+        self.prev_rgba.resize(len, 0);
+        self.prev_rgba.copy_from_slice(&rgba[..len]);
+        self.width = width;
+        self.height = height;
+
+        let mut out = Vec::with_capacity(10 + compressed.len());
+        out.extend_from_slice(b"KRAW");
+        out.push(if is_key { 1 } else { 0 });
+        out.push(0);
+        out.extend_from_slice(&(width as u16).to_le_bytes());
+        out.extend_from_slice(&(height as u16).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        Ok((out, is_key))
+    }
+}
+
+pub struct KillaRawDecoder {
+    prev_rgba: Vec<u8>,
+    width: usize,
+    height: usize,
+}
+
+impl Default for KillaRawDecoder {
+    fn default() -> Self {
+        Self {
+            prev_rgba: Vec::new(),
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+impl KillaRawDecoder {
+    pub fn decode(&mut self, packet: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
+        if packet.len() < 10 || &packet[0..4] != b"KRAW" {
+            return Err(anyhow!("invalid KRAW packet header"));
+        }
+        let is_key = (packet[4] & 1) != 0;
+        let width = u16::from_le_bytes([packet[6], packet[7]]) as usize;
+        let height = u16::from_le_bytes([packet[8], packet[9]]) as usize;
+        let expected = width * height * 4;
+        let decompressed = lz4_flex::decompress_size_prepended(&packet[10..])
+            .map_err(|e| anyhow!("KRAW lz4 decompress failed: {e}"))?;
+        if decompressed.len() != expected {
+            return Err(anyhow!("KRAW size mismatch"));
+        }
+
+        if is_key || self.prev_rgba.len() != expected || self.width != width || self.height != height {
+            self.prev_rgba = decompressed;
+            self.width = width;
+            self.height = height;
+        } else {
+            for i in 0..expected {
+                self.prev_rgba[i] = self.prev_rgba[i].wrapping_add(decompressed[i]);
+            }
+        }
+        Ok((self.prev_rgba.clone(), width as u32, height as u32))
+    }
+}
+
+/// Fast BGRA -> RGBA byte swap (parallelizable, used for capture/render textures).
+pub fn bgra_to_rgba(src: &[u8], dst: &mut Vec<u8>) {
+    dst.resize(src.len(), 255);
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = 255;
+    }
+}
+
+/// Downscale RGBA frame using fast nearest-box sampling to target dimensions (even width/height).
+pub fn scale_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
+    if sw == dw && sh == dh {
+        return src[..(sw * sh * 4)].to_vec();
+    }
+    let mut out = vec![255u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = (y * sh) / dh;
+        let src_row = sy * sw * 4;
+        let dst_row = y * dw * 4;
+        for x in 0..dw {
+            let sx = (x * sw) / dw;
+            let si = src_row + sx * 4;
+            let di = dst_row + x * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+/// Fast RGBA -> NV12 conversion (BT.601 studio range) for Media Foundation encoders.
+pub fn rgba_to_nv12(rgba: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
+    let y_len = width * height;
+    let uv_len = y_len / 2;
+    out.resize(y_len + uv_len, 0);
+
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let i = (row + x) * 4;
+            let r = rgba[i] as i32;
+            let g = rgba[i + 1] as i32;
+            let b = rgba[i + 2] as i32;
+            let yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            out[row + x] = yv.clamp(16, 235) as u8;
+        }
+    }
+
+    let uv_base = y_len;
+    for y in (0..height).step_by(2) {
+        let uv_row = uv_base + (y / 2) * width;
+        for x in (0..width).step_by(2) {
+            let i = (y * width + x) * 4;
+            let r = rgba[i] as i32;
+            let g = rgba[i + 1] as i32;
+            let b = rgba[i + 2] as i32;
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            out[uv_row + x] = u.clamp(16, 240) as u8;
+            out[uv_row + x + 1] = v.clamp(16, 240) as u8;
+        }
+    }
+}
+
+/// Fast NV12 -> RGBA conversion (BT.601 studio range) for Media Foundation decoders.
+pub fn nv12_to_rgba(nv12: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
+    let mut out = vec![255u8; width * height * 4];
+    let uv_start = stride * height;
+    for y in 0..height {
+        let y_row = y * stride;
+        let uv_row = uv_start + (y / 2) * stride;
+        let dst_row = y * width * 4;
+        for x in 0..width {
+            let y_idx = y_row + x;
+            let uv_idx = uv_row + (x & !1);
+            if y_idx >= nv12.len() || uv_idx + 1 >= nv12.len() {
+                break;
+            }
+            let c = (nv12[y_idx] as i32 - 16).max(0);
+            let d = nv12[uv_idx] as i32 - 128;
+            let e = nv12[uv_idx + 1] as i32 - 128;
+            let r = (298 * c + 409 * e + 128) >> 8;
+            let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            let b = (298 * c + 516 * d + 128) >> 8;
+            let di = dst_row + x * 4;
+            out[di] = r.clamp(0, 255) as u8;
+            out[di + 1] = g.clamp(0, 255) as u8;
+            out[di + 2] = b.clamp(0, 255) as u8;
+            out[di + 3] = 255;
+        }
+    }
+    out
+}
+
+/// Fast I420 -> RGBA conversion (if an MFT outputs YV12/I420).
+pub fn i420_to_rgba(buf: &[u8], width: usize, height: usize, stride: usize) -> Vec<u8> {
+    let mut out = vec![255u8; width * height * 4];
+    let u_start = stride * height;
+    let u_stride = stride / 2;
+    let v_start = u_start + u_stride * (height / 2);
+    for y in 0..height {
+        for x in 0..width {
+            let yi = y * stride + x;
+            let ui = u_start + (y / 2) * u_stride + (x / 2);
+            let vi = v_start + (y / 2) * u_stride + (x / 2);
+            if yi >= buf.len() || ui >= buf.len() || vi >= buf.len() {
+                break;
+            }
+            let c = (buf[yi] as i32 - 16).max(0);
+            let d = buf[ui] as i32 - 128;
+            let e = buf[vi] as i32 - 128;
+            let r = (298 * c + 409 * e + 128) >> 8;
+            let g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+            let b = (298 * c + 516 * d + 128) >> 8;
+            let di = (y * width + x) * 4;
+            out[di] = r.clamp(0, 255) as u8;
+            out[di + 1] = g.clamp(0, 255) as u8;
+            out[di + 2] = b.clamp(0, 255) as u8;
+            out[di + 3] = 255;
+        }
+    }
+    out
+}

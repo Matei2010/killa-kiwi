@@ -1,0 +1,15 @@
+[package]
+name = "killa-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+hkdf.workspace = true
+sha2.workspace = true
+rand.workspace = true

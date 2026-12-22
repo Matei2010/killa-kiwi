@@ -1,0 +1,1232 @@
+use egui::{CornerRadius, RichText, Stroke, TextureHandle};
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use killa_media::CaptureSource;
+use killa_protocol::{
+    AudioReceiverConfig, AudioSenderConfig, ChannelId, ChannelInfo, ChannelKind, ChatMessage,
+    ClientMsg, IdentityKeyPair, InviteLink, MessageId, NetworkConfig, RoomCipher, ServerMsg,
+    ServerStats, SoundboardClipInfo, ThemePreset, UserId, UserInfo, VideoReceiverConfig,
+    VideoSenderConfig,
+};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::media_bridge::MediaBridge;
+use crate::net::{derive_bootstrap_room_cipher, spawn_client, NetCommand, NetEvent, NetHandle};
+use crate::p2p::{run_p2p_self_check, P2pSelfCheck};
+use crate::theme::{
+    draw_flashy_warning_banner, draw_update_banner, format_quota_bytes,
+    install_system_fallback_fonts, KillaPalette,
+};
+use crate::ui::settings::SettingsTab;
+use crate::updater::{UpdaterHandle, DEFAULT_UPDATE_REPO};
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ClientPrefs {
+    username: String,
+    invite_input: String,
+    theme: ThemePreset,
+    network_cfg: NetworkConfig,
+    #[serde(default)]
+    update_repo: String,
+}
+
+fn prefs_path() -> PathBuf {
+    directories::ProjectDirs::from("com", "KillaKiwi", "Client")
+        .map(|p| p.config_dir().join("prefs.json"))
+        .unwrap_or_else(|| PathBuf::from("./killa-client-prefs.json"))
+}
+
+fn load_prefs() -> Option<ClientPrefs> {
+    let bytes = std::fs::read(prefs_path()).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AppTab {
+    #[default]
+    Stage,
+    Chat,
+    Soundboard,
+    Settings,
+}
+
+pub struct KillaApp {
+    pub rt: tokio::runtime::Runtime,
+    pub theme: ThemePreset,
+    pub active_tab: AppTab,
+    pub settings_tab: SettingsTab,
+
+    // Connection state
+    pub username: String,
+    pub invite_input: String,
+    pub status_error: Option<String>,
+    pub connected: bool,
+    pub server_name: String,
+    pub active_invite: Option<InviteLink>,
+    pub net: Option<NetHandle>,
+    pub local_server_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+
+    // Identity & E2EE
+    pub identity_keys: IdentityKeyPair,
+    pub room_cipher: Option<RoomCipher>,
+    pub e2ee_enabled: bool,
+    pub my_user_id: Option<UserId>,
+    pub my_accent: [u8; 3],
+
+    // Channels, users & chat
+    pub channels: Vec<ChannelInfo>,
+    pub users: Vec<UserInfo>,
+    pub active_text_channel: Option<ChannelId>,
+    pub my_voice_channel: Option<ChannelId>,
+    pub messages_by_channel: HashMap<ChannelId, Vec<ChatMessage>>,
+    pub chat_draft: String,
+    pub reply_to_msg: Option<MessageId>,
+    pub search_query: String,
+    pub search_results: Vec<ChatMessage>,
+    pub soundboard_clips: Vec<SoundboardClipInfo>,
+    pub show_new_channel_modal: bool,
+    pub new_channel_name: String,
+    pub new_channel_kind: ChannelKind,
+
+    // Voice & streaming configs
+    pub media: MediaBridge,
+    pub audio_sender: AudioSenderConfig,
+    pub video_sender: VideoSenderConfig,
+    pub network_cfg: NetworkConfig,
+    pub p2p_self_check: P2pSelfCheck,
+    pub audio_rx_cfgs: HashMap<UserId, AudioReceiverConfig>,
+    pub video_rx_cfgs: HashMap<UserId, VideoReceiverConfig>,
+    pub selected_peer_for_settings: Option<UserId>,
+    pub selected_input_dev: Option<String>,
+    pub selected_output_dev: Option<String>,
+    pub capture_mode_window: bool,
+    pub selected_monitor_idx: usize,
+    pub selected_window_hwnd: Option<isize>,
+    pub muted: bool,
+    pub deafened: bool,
+    pub am_speaking: bool,
+    pub is_streaming: bool,
+    pub mic_loopback_test: bool,
+
+    // Rendering & telemetry
+    pub video_textures: HashMap<UserId, (u64, TextureHandle)>,
+    pub focused_stream: Option<UserId>,
+    pub pip_streams: Vec<UserId>,
+    pub show_telemetry_hud: bool,
+    pub rtt_ms: f32,
+    pub server_stats: ServerStats,
+    pub fps_history: VecDeque<f32>,
+    last_fps_sample: Instant,
+    last_speaking_sent: bool,
+
+    // Toasts & global hotkeys
+    toasts: VecDeque<(String, Instant)>,
+    _hotkey_mgr: Option<GlobalHotKeyManager>,
+    hk_mute_id: Option<u32>,
+    hk_deaf_id: Option<u32>,
+    hk_clip_id: Option<u32>,
+
+    // Optional automated smoke test exit
+    smoke_frames_remaining: Option<u32>,
+
+    // Auto-updater (GitHub Releases)
+    pub updater: UpdaterHandle,
+    pub update_repo: String,
+
+    // Optional automated screenshot capture
+    screenshot_path: Option<PathBuf>,
+    screenshot_stage: u8,
+    screenshot_wait_frames: u32,
+    screenshot_done: Arc<AtomicBool>,
+    persist_prefs: bool,
+}
+
+impl KillaApp {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        auto_invite: Option<String>,
+        auto_name: Option<String>,
+        smoke_test: bool,
+        screenshot_path: Option<PathBuf>,
+        preview_warning: bool,
+        preview_stage: bool,
+    ) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let saved = load_prefs();
+        let persist_prefs =
+            !preview_warning && !preview_stage && !smoke_test && screenshot_path.is_none();
+        let update_repo = saved
+            .as_ref()
+            .map(|p| p.update_repo.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
+        let updater = UpdaterHandle::default();
+        if !update_repo.trim().is_empty() && !smoke_test && screenshot_path.is_none() {
+            updater.check_now(update_repo.clone());
+        }
+        let theme = saved
+            .as_ref()
+            .map(|p| p.theme)
+            .unwrap_or(ThemePreset::KillaKiwiDark);
+        install_system_fallback_fonts(&cc.egui_ctx);
+        KillaPalette::for_preset(theme).apply_to_egui(&cc.egui_ctx);
+
+        let (dummy_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let media = MediaBridge::new(dummy_tx);
+
+        // Register global hotkeys safely (non-fatal if another app already owns them).
+        let hotkey_mgr = GlobalHotKeyManager::new().ok();
+        let (mut hk_mute_id, mut hk_deaf_id, mut hk_clip_id) = (None, None, None);
+        if let Some(mgr) = &hotkey_mgr {
+            let hk_m = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
+            let hk_d = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
+            let hk_c = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyC);
+            if mgr.register(hk_m).is_ok() {
+                hk_mute_id = Some(hk_m.id());
+            }
+            if mgr.register(hk_d).is_ok() {
+                hk_deaf_id = Some(hk_d.id());
+            }
+            if mgr.register(hk_c).is_ok() {
+                hk_clip_id = Some(hk_c.id());
+            }
+        }
+
+        let default_win = media.windows.first().map(|w| w.hwnd);
+        let should_auto_connect = auto_invite
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let initial_username = auto_name
+            .or_else(|| saved.as_ref().map(|p| p.username.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "KillaPlayer".into());
+        let initial_invite = auto_invite
+            .or_else(|| saved.as_ref().map(|p| p.invite_input.clone()))
+            .unwrap_or_default();
+        let mut initial_network_cfg = saved
+            .as_ref()
+            .map(|p| p.network_cfg.clone())
+            .unwrap_or_default();
+        if preview_warning {
+            initial_network_cfg.p2p_enabled = false;
+        }
+
+        let mut app = Self {
+            rt,
+            theme,
+            active_tab: AppTab::Chat,
+            settings_tab: SettingsTab::AudioSender,
+            username: initial_username,
+            invite_input: initial_invite,
+            status_error: None,
+            connected: false,
+            server_name: "Killa Kiwi HQ".into(),
+            active_invite: None,
+            net: None,
+            local_server_shutdown: None,
+            identity_keys: IdentityKeyPair::generate(),
+            room_cipher: None,
+            e2ee_enabled: true,
+            my_user_id: None,
+            my_accent: [163, 230, 0],
+            channels: Vec::new(),
+            users: Vec::new(),
+            active_text_channel: None,
+            my_voice_channel: None,
+            messages_by_channel: HashMap::new(),
+            chat_draft: String::new(),
+            reply_to_msg: None,
+            search_query: String::new(),
+            search_results: Vec::new(),
+            soundboard_clips: Vec::new(),
+            show_new_channel_modal: false,
+            new_channel_name: String::new(),
+            new_channel_kind: ChannelKind::Text,
+            media,
+            audio_sender: AudioSenderConfig::default(),
+            video_sender: VideoSenderConfig::default(),
+            network_cfg: initial_network_cfg,
+            p2p_self_check: run_p2p_self_check(),
+            audio_rx_cfgs: HashMap::new(),
+            video_rx_cfgs: HashMap::new(),
+            selected_peer_for_settings: None,
+            selected_input_dev: None,
+            selected_output_dev: None,
+            capture_mode_window: false,
+            selected_monitor_idx: 0,
+            selected_window_hwnd: default_win,
+            muted: false,
+            deafened: false,
+            am_speaking: false,
+            is_streaming: false,
+            mic_loopback_test: false,
+            video_textures: HashMap::new(),
+            focused_stream: None,
+            pip_streams: Vec::new(),
+            show_telemetry_hud: false,
+            rtt_ms: 0.0,
+            server_stats: ServerStats::default(),
+            fps_history: VecDeque::with_capacity(60),
+            last_fps_sample: Instant::now(),
+            last_speaking_sent: false,
+            toasts: VecDeque::new(),
+            _hotkey_mgr: hotkey_mgr,
+            hk_mute_id,
+            hk_deaf_id,
+            hk_clip_id,
+            smoke_frames_remaining: if smoke_test { Some(5) } else { None },
+            updater,
+            update_repo,
+            screenshot_path,
+            screenshot_stage: 0,
+            screenshot_wait_frames: 3,
+            screenshot_done: Arc::new(AtomicBool::new(false)),
+            persist_prefs,
+        };
+
+        if preview_stage {
+            app.connected = true;
+            app.active_tab = AppTab::Stage;
+            app.my_user_id = Some(1);
+            app.my_voice_channel = Some(2);
+            app.rtt_ms = 42.0;
+            app.channels = vec![
+                ChannelInfo { id: 1, name: "general".into(), kind: ChannelKind::Text, topic: "Killa Kiwi HQ".into() },
+                ChannelInfo { id: 2, name: "Killa Lounge".into(), kind: ChannelKind::Voice, topic: String::new() },
+                ChannelInfo { id: 3, name: "Gaming 120Hz".into(), kind: ChannelKind::Voice, topic: String::new() },
+            ];
+            let mut st_cfg = VideoSenderConfig::default();
+            st_cfg.height = 1080;
+            st_cfg.fps = 120;
+            app.users = vec![
+                UserInfo {
+                    id: 1,
+                    name: app.username.clone(),
+                    pubkey: [0u8; 32],
+                    voice_channel: Some(2),
+                    muted: false,
+                    deafened: false,
+                    speaking: true,
+                    audio_config: AudioSenderConfig::default(),
+                    streaming: None,
+                    hw_caps: app.media.hw_caps.clone(),
+                    accent_color: [163, 230, 0],
+                    network: NetworkConfig::default(),
+                },
+                UserInfo {
+                    id: 2,
+                    name: "SS HH 88".into(),
+                    pubkey: [0u8; 32],
+                    voice_channel: Some(2),
+                    muted: false,
+                    deafened: false,
+                    speaking: false,
+                    audio_config: AudioSenderConfig::default(),
+                    streaming: Some(st_cfg),
+                    hw_caps: app.media.hw_caps.clone(),
+                    accent_color: [230, 40, 40],
+                    network: NetworkConfig::default(),
+                },
+            ];
+            app.media.peer_video_debug.write().insert(
+                2,
+                crate::media_bridge::PeerVideoDebug {
+                    rx_datagrams: 42,
+                    completed_frames: 3,
+                    dropped_frames: 0,
+                    decode_errors: 0,
+                    waiting_for_keyframe: true,
+                    last_codec: Some(killa_protocol::VideoCodec::Hevc),
+                },
+            );
+            app.server_stats.month_key = "2026-12".into();
+            app.server_stats.month_egress_bytes = 79 * 1024 * 1024;
+            app.server_stats.month_quota_bytes = 200 * 1024 * 1024 * 1024;
+        } else if should_auto_connect {
+            app.connect_from_input();
+        }
+        app
+    }
+
+    pub fn sync_media_runtime(&self) {
+        let cipher = if self.e2ee_enabled {
+            self.room_cipher.clone()
+        } else {
+            None
+        };
+        self.media.sync_runtime(
+            self.my_user_id,
+            self.my_voice_channel.is_some(),
+            self.e2ee_enabled,
+            cipher,
+        );
+    }
+
+    pub fn save_prefs(&self) {
+        if !self.persist_prefs {
+            return;
+        }
+        let path = prefs_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let prefs = ClientPrefs {
+            username: self.username.clone(),
+            invite_input: self.invite_input.clone(),
+            theme: self.theme,
+            network_cfg: self.network_cfg.clone(),
+            update_repo: self.update_repo.clone(),
+        };
+        if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+
+    pub fn palette(&self) -> KillaPalette {
+        KillaPalette::for_preset(self.theme)
+    }
+
+    pub fn set_theme(&mut self, preset: ThemePreset, ctx: &egui::Context) {
+        self.theme = preset;
+        KillaPalette::for_preset(preset).apply_to_egui(ctx);
+        self.save_prefs();
+    }
+
+    pub fn push_toast(&mut self, msg: impl Into<String>) {
+        self.toasts.push_back((msg.into(), Instant::now()));
+        while self.toasts.len() > 4 {
+            self.toasts.pop_front();
+        }
+    }
+
+    pub fn push_network_config(&mut self) {
+        self.network_cfg.clamp();
+        self.save_prefs();
+        if let Some(net) = &self.net {
+            *net.p2p.network.write() = self.network_cfg.clone();
+            let my_id = self.my_user_id.unwrap_or(0);
+            let local = net
+                .p2p
+                .known_endpoints
+                .get(&my_id)
+                .map(|e| e.local_addrs.clone())
+                .unwrap_or_default();
+            let pin = net
+                .p2p
+                .known_endpoints
+                .get(&my_id)
+                .map(|e| e.cert_pin)
+                .unwrap_or([0u8; 32]);
+            net.send_ctrl(ClientMsg::AnnounceP2p {
+                local_addrs: local,
+                p2p_cert_pin: pin,
+                network: self.network_cfg.clone(),
+            });
+        }
+    }
+
+    pub fn missing_p2p_peers(&self) -> Vec<String> {
+        let my_id = self.my_user_id.unwrap_or(0);
+        self.users
+            .iter()
+            .filter(|u| u.id != my_id && (!u.network.p2p_enabled || !u.network.allow_p2p_relay))
+            .map(|u| {
+                if !u.network.p2p_enabled {
+                    format!("{} (P2P OFF)", u.name)
+                } else {
+                    format!("{} (no relay)", u.name)
+                }
+            })
+            .collect()
+    }
+
+    pub fn connect_from_input(&mut self) {
+        let trimmed = self.invite_input.trim().to_string();
+        self.invite_input = trimmed.clone();
+        match InviteLink::parse(&trimmed) {
+            Ok(invite) => {
+                self.status_error = None;
+                self.save_prefs();
+                self.room_cipher = Some(derive_bootstrap_room_cipher(&invite));
+                let handle = spawn_client(
+                    self.rt.handle(),
+                    invite.clone(),
+                    self.username.clone(),
+                    self.identity_keys.public_bytes(),
+                    self.media.hw_caps.clone(),
+                    self.my_accent,
+                    self.network_cfg.clone(),
+                    self.media.incoming_dgram_sender(),
+                );
+                self.media.set_dgram_sender(handle.dgram_tx.clone());
+                self.sync_media_runtime();
+                self.active_invite = Some(invite);
+                self.net = Some(handle);
+                self.push_toast("Connecting via zero-port-forward P2P QUIC...");
+            }
+            Err(e) => {
+                self.status_error = Some(format!("Invalid invite link: {e}"));
+            }
+        }
+    }
+
+    pub fn start_local_server_and_connect(&mut self) {
+        let data_dir = directories::ProjectDirs::from("com", "KillaKiwi", "LocalServer")
+            .map(|p| p.data_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("./killa-local-data"));
+        let opts = killa_server::ServerConfigOpts {
+            bind_addr: "127.0.0.1:7777".parse().unwrap(),
+            public_host: "127.0.0.1".into(),
+            server_name: "Killa Kiwi Local HQ".into(),
+            data_dir,
+            invite_token: None,
+            max_upload_mb: 100,
+            egress_quota_gb: 200,
+            server_relay_max_fps: 30,
+            update_repo: String::new(),
+        };
+        match self.rt.block_on(killa_server::start_server(opts)) {
+            Ok(running) => {
+                let url = running.invite.format_url();
+                self.invite_input = url;
+                self.local_server_shutdown = Some(running.shutdown_tx);
+                self.save_prefs();
+                self.connect_from_input();
+                self.push_toast("Local Killa Kiwi server started on UDP :7777!");
+            }
+            Err(e) => {
+                self.status_error = Some(format!("Failed to start local server: {e}"));
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.media.stop_streaming();
+        self.is_streaming = false;
+        if let Some(net) = self.net.take() {
+            let _ = net.cmd_tx.send(NetCommand::Disconnect);
+        }
+        if let Some(tx) = self.local_server_shutdown.take() {
+            let _ = tx.send(());
+        }
+        self.connected = false;
+        self.my_voice_channel = None;
+        self.sync_media_runtime();
+        self.channels.clear();
+        self.users.clear();
+        self.video_textures.clear();
+        self.pip_streams.clear();
+    }
+
+    pub fn join_voice_channel(&mut self, channel_id: ChannelId) {
+        self.my_voice_channel = Some(channel_id);
+        self.sync_media_runtime();
+        self.media.play_builtin_sfx("builtin:join");
+        if let Some(net) = &self.net {
+            net.send_ctrl(ClientMsg::JoinVoice { channel_id });
+            self.push_voice_state();
+        }
+    }
+
+    pub fn leave_voice(&mut self) {
+        if self.is_streaming {
+            self.toggle_streaming();
+        }
+        self.my_voice_channel = None;
+        self.sync_media_runtime();
+        self.media.play_builtin_sfx("builtin:leave");
+        if let Some(net) = &self.net {
+            net.send_ctrl(ClientMsg::LeaveVoice);
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.media.set_muted(self.muted);
+        self.push_voice_state();
+    }
+
+    pub fn toggle_deafen(&mut self) {
+        self.deafened = !self.deafened;
+        self.media.set_deafened(self.deafened);
+        self.push_voice_state();
+    }
+
+    pub fn push_voice_state(&self) {
+        if let Some(net) = &self.net {
+            net.send_ctrl(ClientMsg::UpdateVoiceState {
+                muted: self.muted,
+                deafened: self.deafened,
+                speaking: self.am_speaking,
+                audio_config: self.audio_sender.clone(),
+            });
+        }
+    }
+
+    pub fn toggle_streaming(&mut self) {
+        if self.is_streaming {
+            self.media.stop_streaming();
+            self.is_streaming = false;
+            if let Some(net) = &self.net {
+                net.send_ctrl(ClientMsg::StopStream);
+            }
+            self.push_toast("Stream stopped.");
+            return;
+        }
+        if self.my_voice_channel.is_none() {
+            if let Some(vc) = self.channels.iter().find(|c| c.kind == ChannelKind::Voice) {
+                self.join_voice_channel(vc.id);
+            } else {
+                self.push_toast("Join a voice channel first!");
+                return;
+            }
+        }
+        let source = if self.capture_mode_window {
+            if let Some(hwnd) = self.selected_window_hwnd {
+                let title = self
+                    .media
+                    .windows
+                    .iter()
+                    .find(|w| w.hwnd == hwnd)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_default();
+                CaptureSource::Window { hwnd, title }
+            } else {
+                CaptureSource::Monitor(self.selected_monitor_idx)
+            }
+        } else {
+            CaptureSource::Monitor(self.selected_monitor_idx)
+        };
+        let my_id = self.my_user_id.unwrap_or(1);
+        let cipher = if self.e2ee_enabled {
+            self.room_cipher.clone()
+        } else {
+            None
+        };
+        let p2p_arc = self.net.as_ref().map(|n| n.p2p.clone());
+        match self.media.start_streaming(my_id, source, &self.video_sender, cipher, p2p_arc) {
+            Ok(backend) => {
+                self.is_streaming = true;
+                self.video_sender.active_backend = backend.clone();
+                self.active_tab = AppTab::Stage;
+                if let Some(net) = &self.net {
+                    net.send_ctrl(ClientMsg::StartStream {
+                        config: self.video_sender.clone(),
+                    });
+                }
+                self.push_toast(format!("LIVE using {backend}!"));
+            }
+            Err(e) => {
+                self.push_toast(format!("Stream start failed: {e}"));
+            }
+        }
+    }
+
+    pub fn update_audio_rx(&mut self, target_id: UserId, cfg: AudioReceiverConfig) {
+        self.audio_rx_cfgs.insert(target_id, cfg.clone());
+        self.media.update_peer_audio_rx(target_id, cfg.clone());
+        if let Some(net) = &self.net {
+            let vcfg = self.video_rx_cfgs.get(&target_id).cloned().unwrap_or_default();
+            net.send_ctrl(ClientMsg::UpdateSubscription {
+                target_user_id: target_id,
+                video: vcfg,
+                audio: cfg,
+            });
+        }
+    }
+
+    pub fn update_video_rx(&mut self, target_id: UserId, cfg: VideoReceiverConfig) {
+        self.video_rx_cfgs.insert(target_id, cfg.clone());
+        self.media.update_peer_video_rx(target_id, cfg.clone());
+        if let Some(net) = &self.net {
+            let acfg = self.audio_rx_cfgs.get(&target_id).cloned().unwrap_or_default();
+            net.send_ctrl(ClientMsg::UpdateSubscription {
+                target_user_id: target_id,
+                video: cfg,
+                audio: acfg,
+            });
+        }
+    }
+
+    /// Smart bandwidth saver: unfocused grid tiles ask for the 30fps low layer; focused tile gets 120fps Source!
+    pub fn sync_auto_layer_subscriptions(&mut self) {
+        let my_id = self.my_user_id.unwrap_or(0);
+        let ids: Vec<UserId> = self
+            .users
+            .iter()
+            .filter(|u| u.id != my_id && u.streaming.is_some())
+            .map(|u| u.id)
+            .collect();
+        for uid in ids {
+            let mut vcfg = self.video_rx_cfgs.get(&uid).cloned().unwrap_or_default();
+            if let Some(foc) = self.focused_stream {
+                if uid == foc || self.pip_streams.contains(&uid) {
+                    vcfg.prefer_low_layer = false;
+                    vcfg.max_fps = 120;
+                } else {
+                    vcfg.prefer_low_layer = true;
+                    vcfg.max_fps = 30;
+                }
+            } else {
+                vcfg.prefer_low_layer = false;
+                vcfg.max_fps = 120;
+            }
+            self.update_video_rx(uid, vcfg);
+        }
+    }
+
+    pub fn save_replay_clip(&mut self) {
+        match self.media.save_replay_clip() {
+            Ok((path, bytes)) => {
+                let mb = bytes as f64 / (1024.0 * 1024.0);
+                self.push_toast(format!(
+                    "Saved clip ({mb:.2} MB) -> {}",
+                    path.file_name().and_then(|s| s.to_str()).unwrap_or("clip.mkv")
+                ));
+            }
+            Err(e) => self.push_toast(format!("Replay save skipped: {e}")),
+        }
+    }
+
+    pub fn upload_file_to_chat(&mut self, channel_id: ChannelId, path: PathBuf) {
+        let filename = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file.bin")
+            .to_string();
+        let mime_type = match path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "mkv" => "video/x-matroska",
+            "mp4" => "video/mp4",
+            "wav" => "audio/wav",
+            _ => "application/octet-stream",
+        }
+        .to_string();
+        let attachment_id = uuid::Uuid::new_v4().simple().to_string();
+        if let Some(net) = &self.net {
+            let _ = net.cmd_tx.send(NetCommand::UploadFile {
+                attachment_id,
+                path,
+                filename: filename.clone(),
+                mime_type,
+                channel_id,
+            });
+            self.push_toast(format!("Uploading {filename}..."));
+        }
+    }
+
+    fn poll_network_and_media(&mut self) {
+        // Global hotkeys
+        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
+            if ev.state == HotKeyState::Pressed {
+                if Some(ev.id) == self.hk_mute_id {
+                    self.toggle_mute();
+                } else if Some(ev.id) == self.hk_deaf_id {
+                    self.toggle_deafen();
+                } else if Some(ev.id) == self.hk_clip_id {
+                    self.save_replay_clip();
+                }
+            }
+        }
+
+        // Drain network events
+        let mut events = Vec::new();
+        if let Some(net) = &self.net {
+            while let Ok(ev) = net.ev_rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        // Keep runtime state synced for the dedicated background media threads.
+        self.sync_media_runtime();
+
+        for ev in events {
+            match ev {
+                NetEvent::Connected => {
+                    self.connected = true;
+                }
+                NetEvent::Disconnected(reason) => {
+                    self.connected = false;
+                    self.status_error = Some(reason);
+                    self.net = None;
+                    self.sync_media_runtime();
+                }
+                NetEvent::RttMs(rtt) => {
+                    self.rtt_ms = rtt;
+                }
+                NetEvent::Toast(t) => self.push_toast(t),
+                NetEvent::Datagram(_) => {}
+                NetEvent::FileUploaded {
+                    channel_id,
+                    attachment_id,
+                    filename,
+                    mime_type,
+                    size_bytes,
+                } => {
+                    if let Some(net) = &self.net {
+                        net.send_ctrl(ClientMsg::SendMessage {
+                            channel_id,
+                            content: String::new(),
+                            encrypted: false,
+                            reply_to: None,
+                            attachment: Some(killa_protocol::AttachmentMeta {
+                                id: attachment_id,
+                                filename,
+                                mime_type,
+                                size_bytes,
+                            }),
+                        });
+                    }
+                }
+                NetEvent::FileDownloaded { path, .. } => {
+                    self.push_toast(format!(
+                        "Downloaded -> {}",
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+                    ));
+                }
+                NetEvent::Control(msg) => self.handle_server_msg(msg),
+            }
+        }
+
+        // Speaking state is updated by the dedicated background audio TX thread.
+        let speaking = self.media.am_speaking();
+        self.am_speaking = speaking;
+        if speaking != self.last_speaking_sent {
+            self.last_speaking_sent = speaking;
+            self.push_voice_state();
+        }
+
+        // Relay keyframe requests
+        while let Ok((target_id, low_layer)) = self.media.keyframe_req_rx.try_recv() {
+            if let Some(net) = &self.net {
+                net.send_ctrl(ClientMsg::RequestKeyframe {
+                    target_user_id: target_id,
+                    low_layer,
+                });
+            }
+        }
+
+        // Sample FPS history for Telemetry HUD sparkline
+        if self.last_fps_sample.elapsed().as_millis() >= 250 {
+            self.last_fps_sample = Instant::now();
+            let (_, tx_fps, _, _, _) = self.media.stream_stats();
+            let sample_fps = if tx_fps > 0.1 {
+                tx_fps
+            } else {
+                self.media
+                    .latest_frames
+                    .read()
+                    .values()
+                    .map(|f| f.fps)
+                    .fold(0.0f32, f32::max)
+            };
+            self.fps_history.push_back(sample_fps);
+            while self.fps_history.len() > 60 {
+                self.fps_history.pop_front();
+            }
+        }
+
+        // Expire old toasts
+        while let Some((_, ts)) = self.toasts.front() {
+            if ts.elapsed().as_secs() >= 4 {
+                self.toasts.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn handle_server_msg(&mut self, msg: ServerMsg) {
+        match msg {
+            ServerMsg::Welcome {
+                user_id,
+                server_name,
+                channels,
+                users,
+                soundboard,
+                stats,
+                update_repo,
+                ..
+            } => {
+                self.my_user_id = Some(user_id);
+                self.server_name = server_name;
+                self.channels = channels;
+                self.users = users;
+                self.soundboard_clips = soundboard;
+                self.server_stats = stats;
+                self.sync_media_runtime();
+                if !update_repo.trim().is_empty() && update_repo.trim() != self.update_repo.trim() {
+                    self.update_repo = update_repo.trim().to_string();
+                    self.save_prefs();
+                    self.updater.check_now(self.update_repo.clone());
+                }
+                if let Some(first_text) = self.channels.iter().find(|c| c.kind == ChannelKind::Text) {
+                    let cid = first_text.id;
+                    self.active_text_channel = Some(cid);
+                    if let Some(net) = &self.net {
+                        net.send_ctrl(ClientMsg::FetchHistory {
+                            channel_id: cid,
+                            before_id: None,
+                            limit: 100,
+                        });
+                    }
+                }
+            }
+            ServerMsg::Error { message } => self.push_toast(format!("Server error: {message}")),
+            ServerMsg::ChannelCreated(ch) => self.channels.push(ch),
+            ServerMsg::UserJoined(u) => {
+                if let (Some(my_id), Some(rc)) = (self.my_user_id, &self.room_cipher) {
+                    if let Ok(env) = rc.wrap_for_peer(&self.identity_keys, my_id, u.id, &u.pubkey) {
+                        if let Some(net) = &self.net {
+                            net.send_ctrl(ClientMsg::SendKeyEnvelope(env));
+                        }
+                    }
+                }
+                self.users.push(u);
+            }
+            ServerMsg::UserLeft { user_id } => {
+                self.users.retain(|u| u.id != user_id);
+                self.media.clear_peer(user_id);
+                self.video_textures.remove(&user_id);
+                self.pip_streams.retain(|&id| id != user_id);
+            }
+            ServerMsg::UserUpdated(u) => {
+                if u.streaming.is_some()
+                    && Some(u.id) != self.my_user_id
+                    && !self.video_textures.contains_key(&u.id)
+                {
+                    if let Some(net) = &self.net {
+                        net.send_ctrl(ClientMsg::RequestKeyframe {
+                            target_user_id: u.id,
+                            low_layer: false,
+                        });
+                    }
+                }
+                if let Some(existing) = self.users.iter_mut().find(|x| x.id == u.id) {
+                    *existing = u;
+                } else {
+                    self.users.push(u);
+                }
+            }
+            ServerMsg::History {
+                channel_id,
+                messages,
+            } => {
+                self.messages_by_channel.insert(channel_id, messages);
+            }
+            ServerMsg::MessageCreated(m) => {
+                self.messages_by_channel
+                    .entry(m.channel_id)
+                    .or_default()
+                    .push(m);
+            }
+            ServerMsg::MessageEdited {
+                message_id,
+                channel_id,
+                content,
+                encrypted,
+            } => {
+                if let Some(list) = self.messages_by_channel.get_mut(&channel_id) {
+                    if let Some(m) = list.iter_mut().find(|x| x.id == message_id) {
+                        m.content = content;
+                        m.encrypted = encrypted;
+                        m.edited = true;
+                    }
+                }
+            }
+            ServerMsg::MessageDeleted {
+                message_id,
+                channel_id,
+            } => {
+                if let Some(list) = self.messages_by_channel.get_mut(&channel_id) {
+                    list.retain(|x| x.id != message_id);
+                }
+            }
+            ServerMsg::ReactionsUpdated {
+                message_id,
+                channel_id,
+                reactions,
+            } => {
+                if let Some(list) = self.messages_by_channel.get_mut(&channel_id) {
+                    if let Some(m) = list.iter_mut().find(|x| x.id == message_id) {
+                        m.reactions = reactions;
+                    }
+                }
+            }
+            ServerMsg::SearchResults { messages, .. } => {
+                self.search_results = messages;
+            }
+            ServerMsg::KeyframeRequested { .. } => {
+                self.media.request_keyframe_send();
+            }
+            ServerMsg::KeyEnvelope(env) => {
+                if let Ok(unwrapped) = RoomCipher::unwrap_from_peer(&self.identity_keys, &env) {
+                    self.room_cipher = Some(unwrapped);
+                    self.sync_media_runtime();
+                }
+            }
+            ServerMsg::SoundboardAdded(clip) => self.soundboard_clips.push(clip),
+            ServerMsg::SoundboardPlayed {
+                clip_id, by_name, ..
+            } => {
+                self.media.play_builtin_sfx(&clip_id);
+                self.push_toast(format!("🔊 {by_name} played SFX"));
+            }
+            ServerMsg::Pong { .. } => {}
+            ServerMsg::Stats(s) => self.server_stats = s,
+            ServerMsg::PeerEndpointsUpdated(_)
+            | ServerMsg::PunchNow { .. }
+            | ServerMsg::RelayTreeUpdated(_)
+            | ServerMsg::SubscriptionMirrored { .. } => {}
+        }
+    }
+}
+
+impl eframe::App for KillaApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_network_and_media();
+
+        // Keep rendering fluidly at high refresh rate while streaming/in voice.
+        if self.is_streaming || !self.media.latest_frames.read().is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+
+        // Push-to-talk key check (V key while held).
+        if self.audio_sender.push_to_talk {
+            let ptt = ctx.input(|i| i.key_down(egui::Key::V));
+            self.media.set_ptt_active(ptt);
+        }
+
+        if !self.connected {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(self.palette().bg))
+                .show(ui, |ui| {
+                    crate::ui::connect::show(self, ui);
+                });
+        } else {
+            egui::Panel::left("killa_sidebar")
+                .exact_size(250.0)
+                .resizable(false)
+                .show(ui, |ui| {
+                    crate::ui::sidebar::show(self, ui);
+                });
+
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(self.palette().bg)
+                        .inner_margin(egui::Margin::same(10)),
+                )
+                .show(ui, |ui| {
+                    // Auto-update banner if a newer GitHub Release exists.
+                    let pal = self.palette();
+                    draw_update_banner(ui, &self.updater, &pal);
+                    // Big flashy P2P warning banner at the top of the workspace whenever P2P is missing/off/fallback!
+                    let quota_used = format_quota_bytes(self.server_stats.month_egress_bytes);
+                    let quota_max = (self.server_stats.month_quota_bytes.max(200 * 1024 * 1024 * 1024)) as f64
+                        / (1024.0 * 1024.0 * 1024.0);
+                    if !self.network_cfg.p2p_enabled {
+                        if draw_flashy_warning_banner(
+                            ui,
+                            &ctx,
+                            "P2P DISABLED — SERVER RELAY ACTIVE (CAPPED 480p @ 15–30 FPS)!",
+                            &format!(
+                                "Streams are still enabled via the VPS server, automatically capped to 480p (15–30 FPS, ~850 kbps) to save your 200 GB quota ({quota_used} / {quota_max:.0} GB used). Enable P2P for 1080p/120fps!"
+                            ),
+                            &pal,
+                            Some("⚡ ENABLE P2P NOW"),
+                        ) {
+                            self.network_cfg.p2p_enabled = true;
+                            self.network_cfg.allow_p2p_relay = true;
+                            self.push_network_config();
+                            self.push_toast("P2P peer features & 1x relay enabled!");
+                        }
+                        ui.add_space(8.0);
+                    } else if !self.p2p_self_check.ok {
+                        if draw_flashy_warning_banner(
+                            ui,
+                            &ctx,
+                            "P2P NETWORK CHECK FAILED — MISSING PEER CAPABILITY!",
+                            &self.p2p_self_check.detail.clone(),
+                            &pal,
+                            Some("↻ RECHECK P2P"),
+                        ) {
+                            self.p2p_self_check = run_p2p_self_check();
+                        }
+                        ui.add_space(8.0);
+                    } else {
+                        let missing = self.missing_p2p_peers();
+                        let emg = self
+                            .net
+                            .as_ref()
+                            .is_some_and(|n| n.p2p.summary_snapshot().emergency_active);
+                        if !missing.is_empty() || emg {
+                            let body = if !missing.is_empty() {
+                                format!(
+                                    "Peers missing full P2P features: {} · Emergency VPS relay may consume your 200 GB quota ({quota_used} / {quota_max:.0} GB used).",
+                                    missing.join(", ")
+                                )
+                            } else {
+                                format!(
+                                    "One or more peers fell back to Emergency VPS Relay (strict NAT/CGNAT). Current VPS egress: {quota_used} / {quota_max:.0} GB."
+                                )
+                            };
+                            if draw_flashy_warning_banner(
+                                ui,
+                                &ctx,
+                                "WARNING: PEER(S) MISSING P2P FEATURES / EMERGENCY RELAY ACTIVE!",
+                                &body,
+                                &pal,
+                                Some("↻ RETRY P2P PUNCH"),
+                            ) {
+                                if let Some(net) = &self.net {
+                                    for u in &self.users {
+                                        if Some(u.id) != self.my_user_id {
+                                            net.send_ctrl(ClientMsg::RequestPunch {
+                                                target_user_id: u.id,
+                                            });
+                                        }
+                                    }
+                                }
+                                self.push_toast("Sent UDP hole-punch retry to peers!");
+                            }
+                            ui.add_space(8.0);
+                        }
+                    }
+
+                    match self.active_tab {
+                        AppTab::Stage => crate::ui::stage::show(self, ui, &ctx),
+                        AppTab::Chat => crate::ui::chat::show(self, ui),
+                        AppTab::Soundboard => crate::ui::soundboard::show(self, ui),
+                        AppTab::Settings => crate::ui::settings::show(self, ui),
+                    }
+                });
+
+            crate::ui::telemetry::show_overlay(self, &ctx);
+            crate::ui::stage::render_pip_viewports(self, &ctx);
+        }
+
+        // Create channel modal
+        if self.show_new_channel_modal {
+            let pal = self.palette();
+            egui::Window::new("Create Channel")
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.new_channel_kind, ChannelKind::Text, "# Text");
+                        ui.selectable_value(&mut self.new_channel_kind, ChannelKind::Voice, "🔊 Voice");
+                    });
+                    ui.text_edit_singleline(&mut self.new_channel_name);
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() && !self.new_channel_name.trim().is_empty() {
+                            if let Some(net) = &self.net {
+                                net.send_ctrl(ClientMsg::CreateChannel {
+                                    name: self.new_channel_name.trim().to_string(),
+                                    kind: self.new_channel_kind,
+                                    topic: String::new(),
+                                });
+                            }
+                            self.new_channel_name.clear();
+                            self.show_new_channel_modal = false;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.show_new_channel_modal = false;
+                        }
+                    });
+                    let _ = pal;
+                });
+        }
+
+        // Toast notifications (bottom right)
+        if !self.toasts.is_empty() {
+            let pal = self.palette();
+            egui::Area::new(egui::Id::unique("killa_toasts"))
+                .anchor(egui::Align2::RIGHT_BOTTOM, egui::Vec2::new(-16.0, -16.0))
+                .show(&ctx, |ui| {
+                    for (txt, _) in &self.toasts {
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1.2, pal.accent))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(txt).size(12.0));
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+        }
+
+        // Automated screenshot capture mode
+        if let Some(out_path) = self.screenshot_path.clone() {
+            ctx.request_repaint();
+            match self.screenshot_stage {
+                0 => {
+                    if self.screenshot_wait_frames == 0 {
+                        self.screenshot_stage = 1;
+                        self.screenshot_wait_frames = 60;
+                        let done = self.screenshot_done.clone();
+                        ctx.request_screenshot(move |img| {
+                            if let Some(parent) = out_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let pixels = img.pixels();
+                            let mut rgba = Vec::with_capacity(pixels.len() * 4);
+                            for px in pixels {
+                                rgba.extend_from_slice(&px.to_srgba_unmultiplied());
+                            }
+                            let sz = img.resolution();
+                            let _ = image::save_buffer(
+                                &out_path,
+                                &rgba,
+                                sz[0] as u32,
+                                sz[1] as u32,
+                                image::ColorType::Rgba8,
+                            );
+                            done.store(true, Ordering::Release);
+                        });
+                    } else {
+                        self.screenshot_wait_frames -= 1;
+                    }
+                }
+                1 => {
+                    if self.screenshot_done.load(Ordering::Acquire)
+                        || self.screenshot_wait_frames == 0
+                    {
+                        self.screenshot_stage = 2;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.screenshot_wait_frames -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Smoke-test mode exits cleanly after rendering initial frames on wgpu.
+        if let Some(rem) = self.smoke_frames_remaining.as_mut() {
+            if *rem == 0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                *rem -= 1;
+                ctx.request_repaint();
+            }
+        }
+    }
+}

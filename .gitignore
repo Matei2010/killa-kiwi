@@ -1,0 +1,10 @@
+/target
+*.old.exe
+*.prev*.exe
+*.update.tmp
+killa-data/
+killa-local-data/
+*.db
+*.db-wal
+*.db-shm
+killa-client-prefs.json
