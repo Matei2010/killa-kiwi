@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_UPDATE_REPO: &str = "";
+pub const DEFAULT_UPDATE_REPO: &str = "Matei2010/killa-kiwi";
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
