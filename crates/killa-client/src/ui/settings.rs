@@ -692,6 +692,16 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
         _ => {}
     }
 
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        let log_str = app.log_file_path.display().to_string();
+        ui.label(RichText::new(format!("Debug Log: {log_str}")).monospace().size(10.0).color(pal.text_dim));
+        if ui.small_button("Copy Path").clicked() {
+            ui.ctx().copy_text(log_str);
+            app.push_toast("Copied debug log path!");
+        }
+    });
+
     ui.add_space(14.0);
     if ui
         .add(

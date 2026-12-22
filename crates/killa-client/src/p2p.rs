@@ -227,6 +227,8 @@ pub struct P2pRouter {
     pub forwarded_video_pkts: AtomicU64,
     pub sent_video_pkts_direct: AtomicU64,
     pub sent_video_pkts_server: AtomicU64,
+    pub send_dgram_errors: AtomicU64,
+    last_router_log: parking_lot::Mutex<std::time::Instant>,
 }
 
 impl Default for P2pRouter {
@@ -243,6 +245,8 @@ impl Default for P2pRouter {
             forwarded_video_pkts: AtomicU64::new(0),
             sent_video_pkts_direct: AtomicU64::new(0),
             sent_video_pkts_server: AtomicU64::new(0),
+            send_dgram_errors: AtomicU64::new(0),
+            last_router_log: parking_lot::Mutex::new(std::time::Instant::now()),
         }
     }
 }
@@ -376,12 +380,43 @@ impl P2pRouter {
 
         match header.kind {
             PacketKind::VideoFragment => {
+                // Periodic verbose router summary when video flows.
+                {
+                    let mut ll = self.last_router_log.lock();
+                    if ll.elapsed() >= Duration::from_secs(2) {
+                        tracing::info!(
+                            "P2P ROUTER video: p2p_en={} direct={:?} voice={:?} need_srv={} has_dir={} sent_dir={} sent_srv={} fwd={} send_errs={}",
+                            net.p2p_enabled,
+                            self.direct_peer_ids(),
+                            self.voice_peers.read().iter().copied().collect::<Vec<_>>(),
+                            self.needs_server_video_relay(),
+                            self.has_direct_video_viewers(),
+                            self.sent_video_pkts_direct.load(Ordering::Relaxed),
+                            self.sent_video_pkts_server.load(Ordering::Relaxed),
+                            self.forwarded_video_pkts.load(Ordering::Relaxed),
+                            self.send_dgram_errors.load(Ordering::Relaxed),
+                        );
+                        *ll = std::time::Instant::now();
+                    }
+                }
                 // Capped 480p @ 15–30 FPS layer: ALWAYS allowed via VPS server relay!
                 if header.is_low_layer() {
                     if self.needs_server_video_relay() {
                         if let Some(sc) = self.server_conn.read().as_ref() {
-                            if sc.send_datagram(raw.clone()).is_ok() {
-                                self.sent_video_pkts_server.fetch_add(1, Ordering::Relaxed);
+                            match sc.send_datagram(raw.clone()) {
+                                Ok(()) => {
+                                    self.sent_video_pkts_server.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    let n = self.send_dgram_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if n <= 5 || n % 100 == 0 {
+                                        tracing::warn!(
+                                            "send_datagram(server 480p) ERR #{n}: len={} max_dg={:?} err={e}",
+                                            raw.len(),
+                                            sc.max_datagram_size()
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -395,9 +430,21 @@ impl P2pRouter {
                                         .is_some_and(|s| s.prefer_low_layer && !s.paused)
                                     {
                                         if let Some(conn) = self.direct_conns.get(&child_id) {
-                                            if conn.send_datagram(raw.clone()).is_ok() {
-                                                self.sent_video_pkts_direct
-                                                    .fetch_add(1, Ordering::Relaxed);
+                                            match conn.send_datagram(raw.clone()) {
+                                                Ok(()) => {
+                                                    self.sent_video_pkts_direct
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                }
+                                                Err(e) => {
+                                                    let n = self.send_dgram_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                                                    if n <= 5 || n % 100 == 0 {
+                                                        tracing::warn!(
+                                                            "send_datagram(direct 480p -> #{child_id}) ERR #{n}: len={} max_dg={:?} err={e}",
+                                                            raw.len(),
+                                                            conn.max_datagram_size()
+                                                        );
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -432,8 +479,20 @@ impl P2pRouter {
                                         }
                                     }
                                 }
-                                if conn.send_datagram(raw.clone()).is_ok() {
-                                    self.sent_video_pkts_direct.fetch_add(1, Ordering::Relaxed);
+                                match conn.send_datagram(raw.clone()) {
+                                    Ok(()) => {
+                                        self.sent_video_pkts_direct.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(e) => {
+                                        let n = self.send_dgram_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                                        if n <= 5 || n % 100 == 0 {
+                                            tracing::warn!(
+                                                "send_datagram(direct HD -> #{child_id}) ERR #{n}: len={} max_dg={:?} err={e}",
+                                                raw.len(),
+                                                conn.max_datagram_size()
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -446,8 +505,21 @@ impl P2pRouter {
                             continue;
                         }
                         if let Some(conn) = self.direct_conns.get(&pid) {
-                            let _ = conn.send_datagram(raw.clone());
-                            self.sent_video_pkts_direct.fetch_add(1, Ordering::Relaxed);
+                            match conn.send_datagram(raw.clone()) {
+                                Ok(()) => {
+                                    self.sent_video_pkts_direct.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    let n = self.send_dgram_errors.fetch_add(1, Ordering::Relaxed) + 1;
+                                    if n <= 5 || n % 100 == 0 {
+                                        tracing::warn!(
+                                            "send_datagram(direct pre-tree -> #{pid}) ERR #{n}: len={} max_dg={:?} err={e}",
+                                            raw.len(),
+                                            conn.max_datagram_size()
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }

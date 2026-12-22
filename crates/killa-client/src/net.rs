@@ -295,6 +295,11 @@ pub fn spawn_client(
                 let in_i = in_r.clone();
                 let ctrl_i = ctrl_r.clone();
                 p2p_i.direct_conns.insert(peer_id, pconn.clone());
+                tracing::info!(
+                    "P2P DIRECT LINK UP with peer #{peer_id} (remote={}, max_dg={:?})",
+                    pconn.remote_address(),
+                    pconn.max_datagram_size()
+                );
                 let _ = ctrl_i.send(ClientMsg::ReportP2pLinks {
                     direct_peers: p2p_i.direct_peer_ids(),
                     peer_rtts_ms: p2p_i.peer_rtts_ms(),
@@ -364,9 +369,17 @@ pub fn spawn_client(
                                     ids.insert(ep.user_id);
                                     p2p_ctrl.known_endpoints.insert(ep.user_id, ep.clone());
                                 }
+                                tracing::info!("PeerEndpointsUpdated: voice_peers={ids:?}");
                                 *p2p_ctrl.voice_peers.write() = ids;
                             }
                             ServerMsg::RelayTreeUpdated(plan) => {
+                                tracing::info!(
+                                    "RelayTreeUpdated: pub=#{} bitrate={} children={:?} emergency={:?}",
+                                    plan.publisher_id,
+                                    plan.stream_bitrate_kbps,
+                                    plan.children_of,
+                                    plan.emergency_peers
+                                );
                                 p2p_ctrl.trees.insert(plan.publisher_id, plan.clone());
                             }
                             ServerMsg::SubscriptionMirrored {
@@ -382,6 +395,12 @@ pub fn spawn_client(
                             ServerMsg::PunchNow { peer, initiator } => {
                                 let peer = peer.clone();
                                 let init = *initiator;
+                                tracing::info!(
+                                    "PunchNow: peer=#{} pub={} local={:?} initiator={init}",
+                                    peer.user_id,
+                                    peer.public_addr,
+                                    peer.local_addrs
+                                );
                                 let p2p_p = p2p_ctrl.clone();
                                 let ep_p = ep_punch.clone();
                                 let ps_p = psock_punch.clone();

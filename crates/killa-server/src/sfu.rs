@@ -103,9 +103,26 @@ pub fn route_datagram(state: &ServerState, sender: &PeerState, raw: Bytes) {
 
     let sender_id: UserId = sender.id;
     let echo = sender.echo_enabled.load(Ordering::Relaxed);
+    let is_video = header.kind == PacketKind::VideoFragment;
+
+    if is_video {
+        let mut lim = sender.video_relay_limiter.lock();
+        lim.debug_ingress_pkts += 1;
+        if lim.debug_last_log.elapsed() >= std::time::Duration::from_secs(2) {
+            tracing::info!(
+                "SFU VIDEO RELAY sender=#{sender_id} cap_fps={} in_pkts={} fwd_pkts={} drop_lim={} low_layer_seen={}",
+                state.server_relay_max_fps,
+                lim.debug_ingress_pkts,
+                lim.debug_fwd_pkts,
+                lim.debug_dropped_lim,
+                header.is_low_layer(),
+            );
+            lim.debug_last_log = Instant::now();
+        }
+    }
 
     // Server-relayed video streams are ALWAYS allowed, strictly capped to 480p @ 15–30 FPS!
-    if header.kind == PacketKind::VideoFragment && !echo && state.server_relay_max_fps > 0 {
+    if is_video && !echo && state.server_relay_max_fps > 0 {
         let effective_cap_fps = pub_relay_fps
             .clamp(SERVER_RELAY_MIN_FPS, SERVER_RELAY_MAX_FPS)
             .min(state.server_relay_max_fps);
@@ -114,6 +131,7 @@ pub fn route_datagram(state: &ServerState, sender: &PeerState, raw: Bytes) {
             .lock()
             .allow_server_video(&header, effective_cap_fps, Instant::now())
         {
+            sender.video_relay_limiter.lock().debug_dropped_lim += 1;
             state
                 .metrics
                 .dropped_temporal_packets
@@ -178,12 +196,32 @@ pub fn route_datagram(state: &ServerState, sender: &PeerState, raw: Bytes) {
 
         match decide_forward(&header, &sub, check_simulcast, pub_dual_audio) {
             ForwardDecision::Forward => {
-                if peer.conn.send_datagram(raw.clone()).is_ok() {
-                    state.record_media_egress(len);
-                    state
-                        .metrics
-                        .forwarded_packets
-                        .fetch_add(1, Ordering::Relaxed);
+                match peer.conn.send_datagram(raw.clone()) {
+                    Ok(()) => {
+                        if is_video {
+                            sender.video_relay_limiter.lock().debug_fwd_pkts += 1;
+                        }
+                        state.record_media_egress(len);
+                        state
+                            .metrics
+                            .forwarded_packets
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        if is_video {
+                            let mut lim = sender.video_relay_limiter.lock();
+                            lim.debug_send_errs += 1;
+                            if lim.debug_send_errs <= 5 || lim.debug_send_errs % 100 == 0 {
+                                tracing::warn!(
+                                    "SFU send_datagram ERR #{}: sender=#{sender_id} -> peer=#{} len={} max_dg={:?} err={e}",
+                                    lim.debug_send_errs,
+                                    peer.id,
+                                    raw.len(),
+                                    peer.conn.max_datagram_size()
+                                );
+                            }
+                        }
+                    }
                 }
             }
             ForwardDecision::DropTemporal => {

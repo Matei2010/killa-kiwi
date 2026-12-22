@@ -299,6 +299,14 @@ impl MediaBridge {
             let _ = std::thread::Builder::new()
                 .name("killa-media-rx".into())
                 .spawn(move || {
+                    let mut rx_last_log = Instant::now();
+                    let mut rx_audio_pkts: u64 = 0;
+                    let mut rx_video_pkts: u64 = 0;
+                    let mut rx_decrypt_errs: u64 = 0;
+                    let mut rx_decoded_ok: u64 = 0;
+                    let mut rx_decode_errs: u64 = 0;
+                    let mut rx_last_dims = (0u32, 0u32);
+                    let mut rx_last_backend = String::new();
                     while !stop.load(Ordering::Relaxed) {
                         let Ok(raw) = in_dgram_rx.recv_timeout(Duration::from_millis(50)) else {
                             continue;
@@ -316,7 +324,10 @@ impl MediaBridge {
                             };
                             match cipher.decrypt_media(&header, &payload) {
                                 Ok(p) => p,
-                                Err(_) => continue,
+                                Err(_) => {
+                                    rx_decrypt_errs += 1;
+                                    continue;
+                                }
                             }
                         } else {
                             payload.to_vec()
@@ -324,6 +335,7 @@ impl MediaBridge {
 
                         match header.kind {
                             PacketKind::MicAudio => {
+                                rx_audio_pkts += 1;
                                 if let Some(a) = audio_arc.read().as_ref() {
                                     a.push_incoming(IncomingAudioPacket {
                                         sender_id: header.sender_id,
@@ -334,6 +346,7 @@ impl MediaBridge {
                                 }
                             }
                             PacketKind::AppStreamAudio => {
+                                rx_audio_pkts += 1;
                                 if let Some(a) = audio_arc.read().as_ref() {
                                     a.push_incoming(IncomingAudioPacket {
                                         sender_id: header.sender_id,
@@ -345,6 +358,7 @@ impl MediaBridge {
                             }
                             PacketKind::SoundboardAudio => {}
                             PacketKind::VideoFragment => {
+                                rx_video_pkts += 1;
                                 let sender_id = header.sender_id;
                                 {
                                     let mut dbg_map = dbg_arc.write();
@@ -411,8 +425,20 @@ impl MediaBridge {
                                         match dec.decode(&frame.data) {
                                             Ok(Some(decoded)) => {
                                                 decoded_ok = true;
+                                                rx_decoded_ok += 1;
+                                                rx_last_dims = (decoded.width, decoded.height);
+                                                rx_last_backend = decoded.backend_name.clone();
                                                 st.decode_errors = 0;
                                                 st.seq += 1;
+                                                if st.seq == 1 {
+                                                    tracing::info!(
+                                                        "RX FIRST DECODED VIDEO FRAME from peer #{sender_id}: {}x{} codec={:?} backend={}",
+                                                        decoded.width,
+                                                        decoded.height,
+                                                        frame.codec,
+                                                        decoded.backend_name
+                                                    );
+                                                }
                                                 frames_arc.write().insert(
                                                     sender_id,
                                                     LatestVideoFrame {
@@ -431,6 +457,7 @@ impl MediaBridge {
                                             Ok(None) => {}
                                             Err(e) => {
                                                 had_error = true;
+                                                rx_decode_errs += 1;
                                                 st.decode_errors += 1;
                                                 tracing::debug!("video decode error for peer #{sender_id}: {e}");
                                             }
@@ -487,6 +514,13 @@ impl MediaBridge {
                                     let mut dbg_map = dbg_arc.write();
                                     let d = dbg_map.entry(sender_id).or_default();
                                     d.dropped_frames = cur_drops;
+                                }
+                                if rx_last_log.elapsed() >= Duration::from_secs(2) {
+                                    tracing::info!(
+                                        "MEDIA RX stats: peer=#{sender_id} audio_pkts={rx_audio_pkts} video_pkts={rx_video_pkts} dec_err_e2ee={rx_decrypt_errs} reasm_frames={cur_completed} drops={cur_drops} decoded_ok={rx_decoded_ok} decode_errs={rx_decode_errs} last_dims={rx_last_dims:?} wait_key={} backend='{rx_last_backend}'",
+                                        !st.got_keyframe
+                                    );
+                                    rx_last_log = Instant::now();
                                 }
                             }
                         }
@@ -701,20 +735,30 @@ impl MediaBridge {
         let force_key = self.force_keyframe.clone();
         force_key.store(true, Ordering::Relaxed);
 
-        let mut encoder = create_encoder(
-            cfg.codec,
-            &self.hw_caps,
-            cfg.width,
-            cfg.height,
-            cfg.fps,
-            cfg.bitrate_kbps,
-        );
-        let hd_backend = encoder.backend_name().to_string();
+        let initial_need_server = p2p.as_ref().is_some_and(|r| r.needs_server_video_relay());
+        let initial_has_direct = p2p.as_ref().map_or(true, |r| r.has_direct_video_viewers());
+        let initial_server_only = initial_need_server && !initial_has_direct;
         let relay_fps = cfg
             .server_relay_fps
             .clamp(SERVER_RELAY_MIN_FPS, SERVER_RELAY_MAX_FPS);
         let relay_interval = Duration::from_nanos(1_000_000_000 / relay_fps as u64);
-        let initial_need_server = p2p.as_ref().is_some_and(|r| r.needs_server_video_relay());
+
+        let mut hd_encoder = if !initial_server_only {
+            Some(create_encoder(
+                cfg.codec,
+                &self.hw_caps,
+                cfg.width,
+                cfg.height,
+                cfg.fps,
+                cfg.bitrate_kbps,
+            ))
+        } else {
+            None
+        };
+        let mut hd_backend = hd_encoder
+            .as_ref()
+            .map(|e| e.backend_name().to_string())
+            .unwrap_or_else(|| "Idle (Server 480p Only)".to_string());
         let mut low_encoder = if cfg.simulcast_low || initial_need_server {
             Some(create_encoder(
                 cfg.codec,
@@ -727,16 +771,22 @@ impl MediaBridge {
         } else {
             None
         };
-        let active_backend =
-            if initial_need_server && !p2p.as_ref().is_some_and(|r| r.has_direct_video_viewers()) {
-                let lb = low_encoder
-                    .as_ref()
-                    .map(|e| e.backend_name().to_string())
-                    .unwrap_or_else(|| hd_backend.clone());
-                format!("{lb} [Server 480p {relay_fps}fps]")
-            } else {
-                hd_backend.clone()
-            };
+        let active_backend = if initial_server_only {
+            let lb = low_encoder
+                .as_ref()
+                .map(|e| e.backend_name().to_string())
+                .unwrap_or_else(|| hd_backend.clone());
+            format!("{lb} [Server 480p {relay_fps}fps]")
+        } else {
+            hd_backend.clone()
+        };
+        tracing::info!(
+            "VIDEO TX starting: my_id={my_id} {}x{}@{} ({} kbps) relay_fps={relay_fps} initial_need_srv={initial_need_server} initial_has_dir={initial_has_direct} backend='{active_backend}'",
+            cfg.width,
+            cfg.height,
+            cfg.fps,
+            cfg.bitrate_kbps,
+        );
 
         {
             let mut rb = self.replay.lock();
@@ -744,14 +794,23 @@ impl MediaBridge {
         }
         self.stream_stats.write().active_backend = active_backend.clone();
 
-        let dgram_tx = self.outgoing_dgram_tx.clone();
+        let dgram_tx = self
+            .runtime
+            .outgoing_dgram_tx
+            .read()
+            .clone()
+            .unwrap_or_else(|| self.outgoing_dgram_tx.clone());
         let stats_arc = self.stream_stats.clone();
         let replay_arc = self.replay.clone();
+        let preview_frames_arc = self.latest_frames.clone();
         let start_inst = self.start_instant;
         let sim_on = cfg.simulcast_low;
         let cfg_codec = cfg.codec;
+        let cfg_w = cfg.width;
+        let cfg_h = cfg.height;
+        let cfg_fps = cfg.fps;
+        let cfg_br = cfg.bitrate_kbps;
         let hw_caps_bg = self.hw_caps.clone();
-        let hd_backend_bg = hd_backend.clone();
         let fid_base = self.frame_id_seq.fetch_add(10_000, Ordering::Relaxed);
         let e2ee_video = e2ee.clone();
 
@@ -763,80 +822,146 @@ impl MediaBridge {
                 let mut win_frames = 0u32;
                 let mut win_bytes = 0u64;
                 let mut last_low_send = Instant::now() - relay_interval;
-                let mut last_low_keyframe = Instant::now() - Duration::from_secs(3);
+                let mut last_low_key_req = Instant::now() - Duration::from_secs(3);
+                let mut last_preview = Instant::now() - Duration::from_millis(100);
+                let mut preview_seq = 0u64;
                 let mut was_need_server = initial_need_server;
-                let mut last_mode_server_only = false;
+                let mut last_mode_server_only = initial_server_only;
+                let mut tx_log_at = Instant::now();
+                let mut tx_cap_frames: u64 = 0;
+                let mut tx_hd_pkts: u64 = 0;
+                let mut tx_low_pkts: u64 = 0;
+                let mut tx_low_keys: u64 = 0;
+                let mut tx_frags_sent: u64 = 0;
 
                 while !enc_stop.load(Ordering::Relaxed) {
                     let Ok(frame) = cap_rx.recv_timeout(Duration::from_millis(20)) else {
                         continue;
                     };
+                    tx_cap_frames += 1;
                     let want_key = force_key.swap(false, Ordering::Relaxed);
                     let need_server = p2p.as_ref().is_some_and(|r| r.needs_server_video_relay());
                     let has_direct = p2p.as_ref().map_or(true, |r| r.has_direct_video_viewers());
                     let server_only = need_server && !has_direct;
                     let low_needed = need_server || sim_on;
 
-                    // 1. Encode full HD 120fps stream when direct P2P viewers exist.
-                    if !server_only {
-                        if let Ok(encoded_pkts) =
-                            encoder.encode(&frame.rgba, frame.width, frame.height, want_key)
-                        {
-                            for ep in encoded_pkts {
-                                win_bytes += ep.data.len() as u64;
-                                win_frames += 1;
-                                let ts_us = start_inst.elapsed().as_micros() as u64;
-                                replay_arc.lock().push_video(ReplayVideoFrame {
-                                    timestamp_ms: ts_us / 1000,
-                                    codec: ep.codec,
-                                    is_keyframe: ep.is_keyframe,
-                                    data: ep.data.clone(),
-                                });
+                    // Throttled local self-preview (~15fps) so the streamer always sees their own live image!
+                    if last_preview.elapsed() >= Duration::from_millis(66) {
+                        last_preview = Instant::now();
+                        preview_seq += 1;
+                        let pw = 424usize;
+                        let ph = 240usize;
+                        let thumb = killa_media::killa_raw::scale_rgba(
+                            &frame.rgba,
+                            frame.width as usize,
+                            frame.height as usize,
+                            pw,
+                            ph,
+                        );
+                        let cur_backend = stats_arc.read().active_backend.clone();
+                        let cur_fps = stats_arc.read().sent_fps;
+                        let cur_kbps = stats_arc.read().sent_kbps;
+                        preview_frames_arc.write().insert(
+                            my_id,
+                            LatestVideoFrame {
+                                seq: preview_seq,
+                                rgba: Arc::new(thumb),
+                                width: pw as u32,
+                                height: ph as u32,
+                                backend_name: cur_backend,
+                                fps: cur_fps,
+                                kbps: cur_kbps,
+                                dropped_frames: 0,
+                                codec: cfg_codec,
+                            },
+                        );
+                    }
 
-                                let tid = if ep.is_keyframe { 0 } else { frame.temporal_id };
-                                if let Ok(frags) = fragment_video_frame(
-                                    my_id,
-                                    frame_id,
-                                    ep.codec,
-                                    tid,
-                                    ep.is_keyframe,
-                                    false,
-                                    ts_us,
-                                    &ep.data,
-                                    e2ee_video.as_ref(),
-                                ) {
-                                    for dg in frags {
-                                        let _ = dgram_tx.send(dg);
+                    // 1. Lazily create & run full HD 120fps encoder only when direct P2P viewers exist.
+                    if !server_only {
+                        if hd_encoder.is_none() {
+                            let enc = create_encoder(
+                                cfg_codec,
+                                &hw_caps_bg,
+                                cfg_w,
+                                cfg_h,
+                                cfg_fps,
+                                cfg_br,
+                            );
+                            hd_backend = enc.backend_name().to_string();
+                            tracing::info!("VIDEO TX lazily created HD encoder: '{hd_backend}'");
+                            hd_encoder = Some(enc);
+                        }
+                        if let Some(encoder) = hd_encoder.as_mut() {
+                            if let Ok(encoded_pkts) =
+                                encoder.encode(&frame.rgba, frame.width, frame.height, want_key)
+                            {
+                                for ep in encoded_pkts {
+                                    tx_hd_pkts += 1;
+                                    win_bytes += ep.data.len() as u64;
+                                    win_frames += 1;
+                                    let ts_us = start_inst.elapsed().as_micros() as u64;
+                                    replay_arc.lock().push_video(ReplayVideoFrame {
+                                        timestamp_ms: ts_us / 1000,
+                                        codec: ep.codec,
+                                        is_keyframe: ep.is_keyframe,
+                                        data: ep.data.clone(),
+                                    });
+
+                                    let tid = if ep.is_keyframe { 0 } else { frame.temporal_id };
+                                    if let Ok(frags) = fragment_video_frame(
+                                        my_id,
+                                        frame_id,
+                                        ep.codec,
+                                        tid,
+                                        ep.is_keyframe,
+                                        false,
+                                        ts_us,
+                                        &ep.data,
+                                        e2ee_video.as_ref(),
+                                    ) {
+                                        for dg in frags {
+                                            tx_frags_sent += 1;
+                                            let _ = dgram_tx.send(dg);
+                                        }
                                     }
+                                    frame_id = frame_id.wrapping_add(1);
                                 }
-                                frame_id = frame_id.wrapping_add(1);
                             }
                         }
                         if last_mode_server_only {
                             last_mode_server_only = false;
-                            stats_arc.write().active_backend = hd_backend_bg.clone();
+                            stats_arc.write().active_backend = hd_backend.clone();
                         }
                     }
 
-                    // 2. Encode capped 480p (848x480) @ 15–30 FPS layer automatically when server relay or low simulcast is active!
+                    // 2. Encode capped 480p (848x480) @ 15–30 FPS layer strictly paced to `relay_interval`!
                     if low_needed {
                         if low_encoder.is_none() {
-                            low_encoder = Some(create_encoder(
+                            let enc = create_encoder(
                                 cfg_codec,
                                 &hw_caps_bg,
                                 SERVER_RELAY_MAX_WIDTH,
                                 SERVER_RELAY_MAX_HEIGHT,
                                 relay_fps,
                                 SERVER_RELAY_BITRATE_KBPS,
-                            ));
+                            );
+                            tracing::info!(
+                                "VIDEO TX lazily created 480p relay encoder: '{}'",
+                                enc.backend_name()
+                            );
+                            low_encoder = Some(enc);
                             was_need_server = false;
                         }
-                        let newly_needed = need_server && !was_need_server;
-                        let need_low_key = want_key
-                            || newly_needed
-                            || last_low_keyframe.elapsed() >= Duration::from_secs(1);
-                        if need_low_key || last_low_send.elapsed() >= relay_interval {
+                        if last_low_send.elapsed() >= relay_interval {
                             last_low_send = Instant::now();
+                            let newly_needed = need_server && !was_need_server;
+                            let need_low_key = want_key
+                                || newly_needed
+                                || last_low_key_req.elapsed() >= Duration::from_secs(1);
+                            if need_low_key {
+                                last_low_key_req = Instant::now();
+                            }
                             if let Some(le) = low_encoder.as_mut() {
                                 let scaled = killa_media::killa_raw::scale_rgba(
                                     &frame.rgba,
@@ -852,8 +977,9 @@ impl MediaBridge {
                                     need_low_key,
                                 ) {
                                     for ep in lpkts {
+                                        tx_low_pkts += 1;
                                         if ep.is_keyframe {
-                                            last_low_keyframe = Instant::now();
+                                            tx_low_keys += 1;
                                         }
                                         let ts_us = start_inst.elapsed().as_micros() as u64;
                                         if server_only {
@@ -878,6 +1004,7 @@ impl MediaBridge {
                                             e2ee_video.as_ref(),
                                         ) {
                                             for dg in frags {
+                                                tx_frags_sent += 1;
                                                 let _ = dgram_tx.send(dg);
                                             }
                                         }
@@ -886,13 +1013,15 @@ impl MediaBridge {
                                 }
                                 if server_only && !last_mode_server_only {
                                     last_mode_server_only = true;
-                                    stats_arc.write().active_backend =
-                                        format!("{} [Server 480p {relay_fps}fps]", le.backend_name());
+                                    stats_arc.write().active_backend = format!(
+                                        "{} [Server 480p {relay_fps}fps]",
+                                        le.backend_name()
+                                    );
                                 }
                             }
+                            was_need_server = need_server;
                         }
                     }
-                    was_need_server = need_server;
 
                     let dt = win_start.elapsed().as_secs_f32();
                     if dt >= 0.5 {
@@ -902,6 +1031,17 @@ impl MediaBridge {
                         win_start = Instant::now();
                         win_frames = 0;
                         win_bytes = 0;
+                    }
+
+                    if tx_log_at.elapsed() >= Duration::from_secs(2) {
+                        let s = stats_arc.read();
+                        tracing::info!(
+                            "VIDEO TX stats: cap_in={tx_cap_frames} hd_pkts={tx_hd_pkts} low_pkts={tx_low_pkts} low_keys={tx_low_keys} frags={tx_frags_sent} need_srv={need_server} has_dir={has_direct} srv_only={server_only} fps={:.1} kbps={} backend='{}'",
+                            s.sent_fps,
+                            s.sent_kbps,
+                            s.active_backend
+                        );
+                        tx_log_at = Instant::now();
                     }
                 }
             })?;

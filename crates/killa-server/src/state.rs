@@ -35,12 +35,33 @@ impl Default for Subscription {
 /// - Drops full HD frames once a 480p low layer is active.
 /// - For legacy clients without a 480p layer, caps to base temporal layer (`temporal_id == 0`).
 /// - Tracks accepted/rejected `frame_id` so multi-fragment frames stay completely intact.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ServerVideoRelayLimiter {
     last_low_layer_at: Option<Instant>,
     last_accepted_frame_id: Option<u32>,
     last_rejected_frame_id: Option<u32>,
     last_accepted_at: Option<Instant>,
+    pub debug_ingress_pkts: u64,
+    pub debug_fwd_pkts: u64,
+    pub debug_dropped_lim: u64,
+    pub debug_send_errs: u64,
+    pub debug_last_log: Instant,
+}
+
+impl Default for ServerVideoRelayLimiter {
+    fn default() -> Self {
+        Self {
+            last_low_layer_at: None,
+            last_accepted_frame_id: None,
+            last_rejected_frame_id: None,
+            last_accepted_at: None,
+            debug_ingress_pkts: 0,
+            debug_fwd_pkts: 0,
+            debug_dropped_lim: 0,
+            debug_send_errs: 0,
+            debug_last_log: Instant::now(),
+        }
+    }
 }
 
 impl ServerVideoRelayLimiter {

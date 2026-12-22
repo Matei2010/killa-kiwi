@@ -54,6 +54,23 @@ pub enum AppTab {
     Settings,
 }
 
+/// Startup options passed from CLI parsing into `KillaApp::new`.
+#[derive(Debug, Clone)]
+pub struct LaunchOptions {
+    pub auto_invite: Option<String>,
+    pub auto_name: Option<String>,
+    pub smoke_test: bool,
+    pub screenshot_path: Option<PathBuf>,
+    pub preview_warning: bool,
+    pub preview_stage: bool,
+    pub log_file_path: PathBuf,
+    pub auto_join_voice: bool,
+    pub auto_stream: bool,
+    pub force_server_relay: bool,
+    pub wait_for_video_screenshot: Option<PathBuf>,
+    pub exit_after_secs: Option<u64>,
+}
+
 pub struct KillaApp {
     pub rt: tokio::runtime::Runtime,
     pub theme: ThemePreset,
@@ -136,26 +153,38 @@ pub struct KillaApp {
     // Auto-updater (GitHub Releases)
     pub updater: UpdaterHandle,
     pub update_repo: String,
+    pub log_file_path: PathBuf,
 
-    // Optional automated screenshot capture
+    // Optional automated screenshot capture & live test flags
     screenshot_path: Option<PathBuf>,
     screenshot_stage: u8,
     screenshot_wait_frames: u32,
     screenshot_done: Arc<AtomicBool>,
+    wait_for_video_screenshot: Option<PathBuf>,
+    auto_join_voice: bool,
+    auto_stream: bool,
+    auto_stream_started: bool,
+    launch_instant: Instant,
+    exit_after_secs: Option<u64>,
     persist_prefs: bool,
 }
 
 impl KillaApp {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        auto_invite: Option<String>,
-        auto_name: Option<String>,
-        smoke_test: bool,
-        screenshot_path: Option<PathBuf>,
-        preview_warning: bool,
-        preview_stage: bool,
-    ) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: LaunchOptions) -> Self {
+        let LaunchOptions {
+            auto_invite,
+            auto_name,
+            smoke_test,
+            screenshot_path,
+            preview_warning,
+            preview_stage,
+            log_file_path,
+            auto_join_voice,
+            auto_stream,
+            force_server_relay,
+            wait_for_video_screenshot,
+            exit_after_secs,
+        } = opts;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -163,8 +192,15 @@ impl KillaApp {
             .expect("tokio runtime");
 
         let saved = load_prefs();
-        let persist_prefs =
-            !preview_warning && !preview_stage && !smoke_test && screenshot_path.is_none();
+        let persist_prefs = !preview_warning
+            && !preview_stage
+            && !smoke_test
+            && screenshot_path.is_none()
+            && !auto_join_voice
+            && !auto_stream
+            && !force_server_relay
+            && wait_for_video_screenshot.is_none()
+            && exit_after_secs.is_none();
         let update_repo = saved
             .as_ref()
             .map(|p| p.update_repo.clone())
@@ -217,8 +253,16 @@ impl KillaApp {
             .as_ref()
             .map(|p| p.network_cfg.clone())
             .unwrap_or_default();
-        if preview_warning {
+        if preview_warning || force_server_relay {
             initial_network_cfg.p2p_enabled = false;
+        }
+        if !update_repo.trim().is_empty()
+            && !smoke_test
+            && screenshot_path.is_none()
+            && wait_for_video_screenshot.is_none()
+            && exit_after_secs.is_none()
+        {
+            updater.check_now(update_repo.clone());
         }
 
         let mut app = Self {
@@ -287,10 +331,17 @@ impl KillaApp {
             smoke_frames_remaining: if smoke_test { Some(5) } else { None },
             updater,
             update_repo,
+            log_file_path,
             screenshot_path,
             screenshot_stage: 0,
             screenshot_wait_frames: 3,
             screenshot_done: Arc::new(AtomicBool::new(false)),
+            wait_for_video_screenshot,
+            auto_join_voice,
+            auto_stream,
+            auto_stream_started: false,
+            launch_instant: Instant::now(),
+            exit_after_secs,
             persist_prefs,
         };
 
@@ -883,6 +934,24 @@ impl KillaApp {
                         });
                     }
                 }
+                if self.auto_join_voice {
+                    if let Some(vc) = self.channels.iter().find(|c| c.kind == ChannelKind::Voice) {
+                        let vcid = vc.id;
+                        tracing::info!("AUTO-JOIN voice channel #{vcid}");
+                        self.join_voice_channel(vcid);
+                        self.active_tab = AppTab::Stage;
+                    }
+                }
+                if self.auto_stream && !self.auto_stream_started {
+                    self.auto_stream_started = true;
+                    self.capture_mode_window = false;
+                    self.selected_monitor_idx = 0;
+                    tracing::info!("AUTO-STREAM starting on Monitor(0)");
+                    self.toggle_streaming();
+                }
+                if self.wait_for_video_screenshot.is_some() {
+                    self.active_tab = AppTab::Stage;
+                }
             }
             ServerMsg::Error { message } => self.push_toast(format!("Server error: {message}")),
             ServerMsg::ChannelCreated(ch) => self.channels.push(ch),
@@ -1216,6 +1285,71 @@ impl eframe::App for KillaApp {
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // Automated wait-for-video screenshot capture mode (live 2-instance viewer verification!)
+        if let Some(out_path) = self.wait_for_video_screenshot.clone() {
+            ctx.request_repaint();
+            let my_id = self.my_user_id.unwrap_or(0);
+            let remote_ready = self
+                .video_textures
+                .iter()
+                .find(|(&uid, &(seq, _))| uid != my_id && seq >= 5)
+                .map(|(&uid, &(seq, _))| (uid, seq));
+            let timed_out = self.launch_instant.elapsed().as_secs() >= 15;
+            match self.screenshot_stage {
+                0 => {
+                    if remote_ready.is_some() || timed_out {
+                        tracing::info!(
+                            "WAIT_FOR_VIDEO trigger: remote_ready={remote_ready:?} timed_out={timed_out} debug={:?}",
+                            *self.media.peer_video_debug.read()
+                        );
+                        self.screenshot_stage = 1;
+                        self.screenshot_wait_frames = 60;
+                        let done = self.screenshot_done.clone();
+                        ctx.request_screenshot(move |img| {
+                            if let Some(parent) = out_path.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            let pixels = img.pixels();
+                            let mut rgba = Vec::with_capacity(pixels.len() * 4);
+                            for px in pixels {
+                                rgba.extend_from_slice(&px.to_srgba_unmultiplied());
+                            }
+                            let sz = img.resolution();
+                            let _ = image::save_buffer(
+                                &out_path,
+                                &rgba,
+                                sz[0] as u32,
+                                sz[1] as u32,
+                                image::ColorType::Rgba8,
+                            );
+                            done.store(true, Ordering::Release);
+                        });
+                    }
+                }
+                1 => {
+                    if self.screenshot_done.load(Ordering::Acquire)
+                        || self.screenshot_wait_frames == 0
+                    {
+                        self.screenshot_stage = 2;
+                        tracing::info!("WAIT_FOR_VIDEO screenshot saved; closing cleanly");
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        self.screenshot_wait_frames -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Automated timed exit (for headless live test streamer/viewer instances).
+        if let Some(secs) = self.exit_after_secs {
+            if self.launch_instant.elapsed().as_secs() >= secs {
+                tracing::info!("EXIT_AFTER_SECS ({secs}s) reached; shutting down cleanly");
+                self.disconnect();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 

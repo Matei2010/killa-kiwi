@@ -7,6 +7,10 @@ mod ui;
 mod updater;
 
 use clap::Parser;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use tracing_subscriber::fmt::MakeWriter;
 
 #[derive(Parser, Debug)]
 #[command(name = "killa-client", about = "Killa Kiwi — 120fps Pure-Rust Voice, Stream & Chat Client")]
@@ -25,7 +29,7 @@ struct Args {
 
     /// Render the UI, save a PNG screenshot to this path, and exit cleanly.
     #[arg(long)]
-    screenshot: Option<std::path::PathBuf>,
+    screenshot: Option<PathBuf>,
 
     /// Preview the flashy P2P warning banner without altering saved prefs.
     #[arg(long)]
@@ -34,19 +38,134 @@ struct Args {
     /// Preview the connected Stage & Sidebar layout for UI verification.
     #[arg(long)]
     preview_stage: bool,
+
+    /// Explicit debug log file path (defaults to `%APPDATA%/KillaKiwi/Client/logs/killa-client-<pid>.log`).
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+
+    /// Automatically join the first voice channel after connecting (used for live tests).
+    #[arg(long)]
+    auto_join_voice: bool,
+
+    /// Automatically start streaming Monitor 1 after joining voice (used for live tests).
+    #[arg(long)]
+    auto_stream: bool,
+
+    /// Force `p2p_enabled = false` in memory without altering saved prefs (tests 480p server relay).
+    #[arg(long)]
+    force_server_relay: bool,
+
+    /// Switch to Stage, wait until a remote peer decodes >=5 frames into a GPU texture (max 15s), capture PNG, and exit.
+    #[arg(long)]
+    wait_for_video_screenshot: Option<PathBuf>,
+
+    /// Cleanly exit after this many seconds (for automated test runs).
+    #[arg(long)]
+    exit_after_secs: Option<u64>,
+}
+
+struct TeeWriter {
+    file: Arc<Mutex<std::fs::File>>,
+}
+
+impl Write for TeeWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let _ = std::io::stderr().write_all(buf);
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.write_all(buf);
+            let _ = f.flush();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let _ = std::io::stderr().flush();
+        if let Ok(mut f) = self.file.lock() {
+            let _ = f.flush();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct TeeMakeWriter {
+    file: Arc<Mutex<std::fs::File>>,
+}
+
+impl<'a> MakeWriter<'a> for TeeMakeWriter {
+    type Writer = TeeWriter;
+    fn make_writer(&'a self) -> Self::Writer {
+        TeeWriter {
+            file: self.file.clone(),
+        }
+    }
+}
+
+fn default_log_file() -> PathBuf {
+    let dir = directories::ProjectDirs::from("com", "KillaKiwi", "Client")
+        .map(|p| p.config_dir().join("logs"))
+        .unwrap_or_else(|| PathBuf::from("./logs"));
+    dir.join(format!("killa-client-{}.log", std::process::id()))
+}
+
+fn init_logging(explicit: Option<PathBuf>) -> PathBuf {
+    let path = explicit.unwrap_or_else(default_log_file);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "killa_client=debug,killa_media=debug,killa_server=debug".into());
+
+    if let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+    {
+        let writer = TeeMakeWriter {
+            file: Arc::new(Mutex::new(file)),
+        };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_target(true)
+            .with_thread_names(true)
+            .with_writer(writer)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_thread_names(true)
+            .try_init();
+    }
+    path
 }
 
 fn main() -> eframe::Result<()> {
     updater::cleanup_old_binary();
-
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "killa_client=info,killa_media=info,killa_server=info".into()),
-        )
-        .init();
-
     let args = Args::parse();
+    let log_path = init_logging(args.log_file.clone());
+    tracing::info!(
+        "=== KILLA KIWI v{} START (pid={}, log={}) ===",
+        updater::CURRENT_VERSION,
+        std::process::id(),
+        log_path.display()
+    );
+
+    let launch_cfg = app::LaunchOptions {
+        auto_invite: args.invite.clone(),
+        auto_name: args.name.clone(),
+        smoke_test: args.smoke_test,
+        screenshot_path: args.screenshot.clone(),
+        preview_warning: args.preview_warning,
+        preview_stage: args.preview_stage,
+        log_file_path: log_path,
+        auto_join_voice: args.auto_join_voice,
+        auto_stream: args.auto_stream,
+        force_server_relay: args.force_server_relay,
+        wait_for_video_screenshot: args.wait_for_video_screenshot.clone(),
+        exit_after_secs: args.exit_after_secs,
+    };
 
     let native_opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -59,16 +178,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "KILLA KIWI",
         native_opts,
-        Box::new(move |cc| {
-            Ok(Box::new(app::KillaApp::new(
-                cc,
-                args.invite.clone(),
-                args.name.clone(),
-                args.smoke_test,
-                args.screenshot.clone(),
-                args.preview_warning,
-                args.preview_stage,
-            )))
-        }),
+        Box::new(move |cc| Ok(Box::new(app::KillaApp::new(cc, launch_cfg.clone())))),
     )
 }
