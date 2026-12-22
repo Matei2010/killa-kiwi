@@ -38,6 +38,70 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("v{}", crate::updater::CURRENT_VERSION))
+                        .monospace()
+                        .size(10.0)
+                        .color(pal.text_dim),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    match app.updater.state() {
+                        crate::updater::UpdateState::Available(rel) => {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("⬇ Update v{}", rel.version))
+                                    .size(10.0)
+                                    .strong()
+                                    .color(pal.bg),
+                            )
+                            .fill(pal.accent);
+                            if ui.add(btn).clicked() {
+                                app.updater.install_and_restart(rel);
+                            }
+                        }
+                        crate::updater::UpdateState::Checking => {
+                            ui.label(
+                                RichText::new("⏳ Checking...")
+                                    .size(10.0)
+                                    .color(pal.text_dim),
+                            );
+                        }
+                        crate::updater::UpdateState::Downloading {
+                            downloaded, total, ..
+                        } => {
+                            let lbl = if total > 0 {
+                                let pct = ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                                format!("⬇ {pct:.0}%")
+                            } else {
+                                "⬇ Updating...".to_string()
+                            };
+                            ui.label(RichText::new(lbl).size(10.0).strong().color(pal.accent));
+                        }
+                        crate::updater::UpdateState::Error(_) => {
+                            if ui
+                                .add(egui::Button::new(
+                                    RichText::new("⚠ Retry Update")
+                                        .size(10.0)
+                                        .color(pal.crimson),
+                                ))
+                                .clicked()
+                            {
+                                app.trigger_manual_update_check();
+                            }
+                        }
+                        crate::updater::UpdateState::Idle
+                        | crate::updater::UpdateState::UpToDate(_) => {
+                            let btn = ui.small_button("↻ Update").on_hover_text(format!(
+                                "Installed: v{} — click to check GitHub Releases for updates",
+                                crate::updater::CURRENT_VERSION
+                            ));
+                            if btn.clicked() {
+                                app.trigger_manual_update_check();
+                            }
+                        }
+                    }
+                });
+            });
             ui.add_space(4.0);
             draw_quota_bar(ui, &app.server_stats, &pal);
             ui.separator();

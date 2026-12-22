@@ -663,7 +663,7 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
             app.save_prefs();
         }
         if ui.button("↻ Check for Updates").clicked() {
-            app.updater.check_now(app.update_repo.clone());
+            app.trigger_manual_update_check();
         }
     });
     match app.updater.state() {
@@ -688,6 +688,14 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
         }
         crate::updater::UpdateState::Error(e) => {
             ui.label(RichText::new(format!("Update check error: {e}")).size(11.0).color(pal.crimson));
+            let releases_url = format!(
+                "https://github.com/{}/releases/latest",
+                app.effective_update_repo()
+            );
+            ui.hyperlink_to(
+                RichText::new("🌐 Open GitHub Releases").size(11.0).color(pal.accent),
+                releases_url,
+            );
         }
         _ => {}
     }

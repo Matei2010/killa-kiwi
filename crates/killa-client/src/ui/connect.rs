@@ -13,32 +13,113 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
     let full_rect = ui.max_rect();
     paint_splatter(ui.painter(), full_rect, pal.crimson, 777);
 
-    // Top-right theme switcher
-    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-        ui.add_space(12.0);
-        for preset in [
-            ThemePreset::KillaEnergy,
-            ThemePreset::KillaDryLight,
-            ThemePreset::KillaKiwiDark,
-        ] {
-            let selected = app.theme == preset;
-            let btn = egui::Button::new(
-                RichText::new(preset_label(preset))
-                    .size(11.0)
-                    .color(if selected { pal.bg } else { pal.text_dim }),
-            )
-            .fill(if selected { pal.accent } else { pal.card });
-            if ui.add(btn).clicked() {
-                app.set_theme(preset, ui.ctx());
-            }
-        }
-    });
+    // Top bar: version + manual Update button on the left, theme switcher on the right.
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                pill_badge(
+                    ui,
+                    &format!("v{}", crate::updater::CURRENT_VERSION),
+                    pal.card,
+                    pal.text_dim,
+                );
+                match app.updater.state() {
+                    crate::updater::UpdateState::Available(rel) => {
+                        let btn = egui::Button::new(
+                            RichText::new(format!("⬇ Update to v{}", rel.version))
+                                .size(11.0)
+                                .strong()
+                                .color(pal.bg),
+                        )
+                        .fill(pal.accent);
+                        if ui.add(btn).clicked() {
+                            app.updater.install_and_restart(rel);
+                        }
+                    }
+                    crate::updater::UpdateState::Checking => {
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new(
+                                RichText::new("⏳ Checking...").size(11.0).color(pal.text_dim),
+                            )
+                            .fill(pal.card),
+                        );
+                    }
+                    crate::updater::UpdateState::Downloading {
+                        downloaded, total, ..
+                    } => {
+                        let lbl = if total > 0 {
+                            let pct = ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0);
+                            format!("⬇ Updating {pct:.0}%...")
+                        } else {
+                            "⬇ Updating...".to_string()
+                        };
+                        ui.label(RichText::new(lbl).size(11.0).strong().color(pal.accent));
+                    }
+                    crate::updater::UpdateState::Error(_) => {
+                        let btn = egui::Button::new(
+                            RichText::new("⚠ Retry Update")
+                                .size(11.0)
+                                .strong()
+                                .color(pal.crimson),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0, pal.crimson));
+                        if ui.add(btn).clicked() {
+                            app.trigger_manual_update_check();
+                        }
+                    }
+                    crate::updater::UpdateState::UpToDate(_) => {
+                        let btn = egui::Button::new(
+                            RichText::new("↻ Check Update").size(11.0).color(pal.text),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0, pal.border));
+                        if ui.add(btn).clicked() {
+                            app.trigger_manual_update_check();
+                        }
+                        ui.label(RichText::new("✓ Up to date").size(10.5).color(pal.accent));
+                    }
+                    crate::updater::UpdateState::Idle => {
+                        let btn = egui::Button::new(
+                            RichText::new("↻ Check Update").size(11.0).color(pal.text),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0, pal.border));
+                        if ui.add(btn).clicked() {
+                            app.trigger_manual_update_check();
+                        }
+                    }
+                }
 
-    ui.add_space(6.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    for preset in [
+                        ThemePreset::KillaEnergy,
+                        ThemePreset::KillaDryLight,
+                        ThemePreset::KillaKiwiDark,
+                    ] {
+                        let selected = app.theme == preset;
+                        let btn = egui::Button::new(
+                            RichText::new(preset_label(preset))
+                                .size(11.0)
+                                .color(if selected { pal.bg } else { pal.text_dim }),
+                        )
+                        .fill(if selected { pal.accent } else { pal.card });
+                        if ui.add(btn).clicked() {
+                            app.set_theme(preset, ui.ctx());
+                        }
+                    }
+                });
+            });
+        });
+
+    ui.add_space(4.0);
+    let update_repo = app.effective_update_repo();
     egui::Frame::new()
         .inner_margin(egui::Margin::symmetric(24, 0))
         .show(ui, |ui| {
-            draw_update_banner(ui, &app.updater, &pal);
+            draw_update_banner(ui, &app.updater, &update_repo, &pal);
         });
     // BIG FLASHY WARNING RIGHT AT THE START if any P2P peer feature is missing or disabled!
     let p2p_missing = !app.network_cfg.p2p_enabled

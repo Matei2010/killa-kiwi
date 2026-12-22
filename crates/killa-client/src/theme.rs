@@ -472,10 +472,11 @@ pub fn draw_quota_bar(ui: &mut egui::Ui, stats: &killa_protocol::ServerStats, pa
 }
 
 /// Sleek electric-kiwi banner shown on Connect screen and main workspace whenever
-/// a newer GitHub Release is available or actively downloading.
+/// a newer GitHub Release is available, actively downloading, or fails to check.
 pub fn draw_update_banner(
     ui: &mut egui::Ui,
     updater: &crate::updater::UpdaterHandle,
+    repo_slug: &str,
     pal: &KillaPalette,
 ) {
     use crate::updater::{UpdateState, CURRENT_VERSION};
@@ -498,6 +499,12 @@ pub fn draw_update_banner(
                             .size(12.5)
                             .color(pal.text),
                         );
+                        if !rel.html_url.is_empty() {
+                            ui.hyperlink_to(
+                                egui::RichText::new("Releases").size(11.0).color(pal.accent),
+                                &rel.html_url,
+                            );
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
@@ -528,6 +535,15 @@ pub fn draw_update_banner(
             } else {
                 0.0
             };
+            let dl_mb = downloaded as f64 / (1024.0 * 1024.0);
+            let label_txt = if total > 0 {
+                format!(
+                    "Downloading Killa Kiwi v{version}... {dl_mb:.1} / {:.1} MB",
+                    total as f64 / (1024.0 * 1024.0)
+                )
+            } else {
+                format!("Downloading Killa Kiwi v{version}... {dl_mb:.1} MB downloaded...")
+            };
             egui::Frame::new()
                 .fill(pal.card)
                 .stroke(Stroke::new(1.5, pal.accent))
@@ -536,13 +552,9 @@ pub fn draw_update_banner(
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            egui::RichText::new(format!(
-                                "Downloading Killa Kiwi v{version}... {:.1} / {:.1} MB",
-                                downloaded as f64 / (1024.0 * 1024.0),
-                                total as f64 / (1024.0 * 1024.0)
-                            ))
-                            .size(12.0)
-                            .color(pal.accent),
+                            egui::RichText::new(label_txt)
+                                .size(12.0)
+                                .color(pal.accent),
                         );
                         ui.add(egui::ProgressBar::new(frac).fill(pal.accent));
                     });
@@ -550,6 +562,56 @@ pub fn draw_update_banner(
             ui.add_space(6.0);
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(80));
+        }
+        UpdateState::Error(err) => {
+            let slug = crate::updater::normalize_repo(repo_slug)
+                .unwrap_or_else(|| crate::updater::DEFAULT_UPDATE_REPO.to_string());
+            let releases_url = format!("https://github.com/{slug}/releases/latest");
+            egui::Frame::new()
+                .fill(pal.card)
+                .stroke(Stroke::new(1.5, pal.crimson))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        pill_badge(ui, "UPDATE ERR", pal.crimson, Color32::WHITE);
+                        let msg_w = (ui.available_width() - 180.0).max(120.0);
+                        ui.allocate_ui(Vec2::new(msg_w, 0.0), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err)
+                                        .size(11.5)
+                                        .color(pal.text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                                updater.clear_error();
+                            }
+                            ui.hyperlink_to(
+                                egui::RichText::new("🌐 GitHub").size(11.0).color(pal.accent),
+                                &releases_url,
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("↻ Retry")
+                                            .strong()
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.crimson),
+                                )
+                                .clicked()
+                            {
+                                updater.check_now(slug.clone());
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
         }
         _ => {}
     }

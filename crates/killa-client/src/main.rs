@@ -62,6 +62,10 @@ struct Args {
     /// Cleanly exit after this many seconds (for automated test runs).
     #[arg(long)]
     exit_after_secs: Option<u64>,
+
+    /// Probe GitHub Releases API, redirect fallback, and asset download header (PE MZ), then exit.
+    #[arg(long)]
+    check_update: bool,
 }
 
 struct TeeWriter {
@@ -151,6 +155,58 @@ fn main() -> eframe::Result<()> {
         std::process::id(),
         log_path.display()
     );
+
+    if args.check_update {
+        let repo = updater::DEFAULT_UPDATE_REPO;
+        println!(
+            "Killa Kiwi v{} — live updater self-check against {repo}",
+            updater::CURRENT_VERSION
+        );
+        let api_res = updater::fetch_latest_release_info(repo);
+        let rel = match api_res {
+            Ok(info) => {
+                println!(
+                    "OK [primary]: tag={} version={} asset={} size={} url={}",
+                    info.tag, info.version, info.asset_name, info.size_bytes, info.download_url
+                );
+                info
+            }
+            Err(e) => {
+                eprintln!("FAIL [primary]: {e}");
+                std::process::exit(1);
+            }
+        };
+        match updater::fetch_latest_release_via_redirect(repo) {
+            Ok(redir) => {
+                println!(
+                    "OK [redirect]: tag={} url={}",
+                    redir.tag, redir.download_url
+                );
+            }
+            Err(e) => {
+                eprintln!("FAIL [redirect]: {e}");
+                std::process::exit(1);
+            }
+        }
+        match updater::verify_download_reachable(&rel.download_url) {
+            Ok((status, is_mz)) => {
+                println!("OK [download]: HTTP {status}, PE_MZ={is_mz}");
+                if !is_mz {
+                    eprintln!("FAIL [download]: missing PE MZ header");
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("FAIL [download]: {e}");
+                std::process::exit(1);
+            }
+        }
+        println!(
+            "RESULT: newer_available={}",
+            updater::is_newer_version(&rel.tag, updater::CURRENT_VERSION)
+        );
+        std::process::exit(0);
+    }
 
     let launch_cfg = app::LaunchOptions {
         auto_invite: args.invite.clone(),

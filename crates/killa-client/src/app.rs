@@ -22,7 +22,7 @@ use crate::theme::{
     install_system_fallback_fonts, KillaPalette,
 };
 use crate::ui::settings::SettingsTab;
-use crate::updater::{UpdaterHandle, DEFAULT_UPDATE_REPO};
+use crate::updater::{UpdateState, UpdaterHandle, DEFAULT_UPDATE_REPO};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ClientPrefs {
@@ -153,6 +153,7 @@ pub struct KillaApp {
     // Auto-updater (GitHub Releases)
     pub updater: UpdaterHandle,
     pub update_repo: String,
+    pub manual_update_toast_pending: bool,
     pub log_file_path: PathBuf,
 
     // Optional automated screenshot capture & live test flags
@@ -207,9 +208,6 @@ impl KillaApp {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
         let updater = UpdaterHandle::default();
-        if !update_repo.trim().is_empty() && !smoke_test && screenshot_path.is_none() {
-            updater.check_now(update_repo.clone());
-        }
         let theme = saved
             .as_ref()
             .map(|p| p.theme)
@@ -331,6 +329,7 @@ impl KillaApp {
             smoke_frames_remaining: if smoke_test { Some(5) } else { None },
             updater,
             update_repo,
+            manual_update_toast_pending: false,
             log_file_path,
             screenshot_path,
             screenshot_stage: 0,
@@ -889,6 +888,28 @@ impl KillaApp {
             }
         }
 
+        // Surface manual update check outcomes via toast notifications.
+        if self.manual_update_toast_pending {
+            match self.updater.state() {
+                UpdateState::UpToDate(v) => {
+                    self.manual_update_toast_pending = false;
+                    self.push_toast(format!("✓ Killa Kiwi v{v} is up to date!"));
+                }
+                UpdateState::Available(rel) => {
+                    self.manual_update_toast_pending = false;
+                    self.push_toast(format!(
+                        "Update v{} available! Click Download & Restart.",
+                        rel.version
+                    ));
+                }
+                UpdateState::Error(e) => {
+                    self.manual_update_toast_pending = false;
+                    self.push_toast(format!("Update check failed: {e}"));
+                }
+                _ => {}
+            }
+        }
+
         // Expire old toasts
         while let Some((_, ts)) = self.toasts.front() {
             if ts.elapsed().as_secs() >= 4 {
@@ -897,6 +918,24 @@ impl KillaApp {
                 break;
             }
         }
+    }
+
+    pub fn effective_update_repo(&self) -> String {
+        let trimmed = self.update_repo.trim();
+        if trimmed.is_empty() {
+            DEFAULT_UPDATE_REPO.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn trigger_manual_update_check(&mut self) {
+        if self.update_repo.trim().is_empty() {
+            self.update_repo = DEFAULT_UPDATE_REPO.to_string();
+        }
+        let repo = self.effective_update_repo();
+        self.manual_update_toast_pending = true;
+        self.updater.check_now(repo);
     }
 
     fn handle_server_msg(&mut self, msg: ServerMsg) {
@@ -918,10 +957,20 @@ impl KillaApp {
                 self.soundboard_clips = soundboard;
                 self.server_stats = stats;
                 self.sync_media_runtime();
-                if !update_repo.trim().is_empty() && update_repo.trim() != self.update_repo.trim() {
+                let repo_changed = !update_repo.trim().is_empty()
+                    && update_repo.trim() != self.update_repo.trim();
+                if repo_changed {
                     self.update_repo = update_repo.trim().to_string();
                     self.save_prefs();
-                    self.updater.check_now(self.update_repo.clone());
+                }
+                if self.persist_prefs
+                    && (repo_changed
+                        || matches!(
+                            self.updater.state(),
+                            UpdateState::Idle | UpdateState::Error(_)
+                        ))
+                {
+                    self.updater.check_now(self.effective_update_repo());
                 }
                 if let Some(first_text) = self.channels.iter().find(|c| c.kind == ChannelKind::Text) {
                     let cid = first_text.id;
@@ -1102,9 +1151,10 @@ impl eframe::App for KillaApp {
                         .inner_margin(egui::Margin::same(10)),
                 )
                 .show(ui, |ui| {
-                    // Auto-update banner if a newer GitHub Release exists.
+                    // Auto-update banner if a newer GitHub Release exists or check failed.
                     let pal = self.palette();
-                    draw_update_banner(ui, &self.updater, &pal);
+                    let update_repo = self.effective_update_repo();
+                    draw_update_banner(ui, &self.updater, &update_repo, &pal);
                     // Big flashy P2P warning banner at the top of the workspace whenever P2P is missing/off/fallback!
                     let quota_used = format_quota_bytes(self.server_stats.month_egress_bytes);
                     let quota_max = (self.server_stats.month_quota_bytes.max(200 * 1024 * 1024 * 1024)) as f64
