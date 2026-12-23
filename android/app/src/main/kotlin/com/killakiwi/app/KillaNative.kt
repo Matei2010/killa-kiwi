@@ -28,7 +28,22 @@ object KillaNative {
     external fun nativeAuthResumeSession(invite: String, sessionToken: String): Boolean
     external fun nativeAuthRequestReset(invite: String, email: String): Boolean
     external fun nativeAuthConfirmReset(invite: String, email: String, code: String, newPassword: String): Boolean
-    external fun nativeAuthFederated(invite: String, email: String, username: String): Boolean
+    external fun nativeAuthFederated(
+        invite: String,
+        email: String,
+        username: String,
+        avatarB64: String,
+        cosmeticId: String,
+    ): Boolean
+    external fun nativeUpdateProfile(
+        r: Int,
+        g: Int,
+        b: Int,
+        avatarB64: String,
+        updateAvatar: Boolean,
+        cosmeticId: String,
+    )
+    external fun nativeUpdateServerIcon(iconB64: String)
     external fun nativeSignOut(sessionToken: String)
     external fun nativeDisconnect()
     external fun nativeSendMessage(channelId: Long, content: String, encrypted: Boolean)
@@ -64,11 +79,15 @@ data class KillaUser(
     val spotifyTrack: String?,
     val spotifyArtist: String?,
     val accentRgb: Triple<Int, Int, Int>,
+    val avatarB64: String? = null,
+    val avatarCosmetic: String = "none",
 )
 
 data class KillaOfflineMember(
     val name: String,
     val accentRgb: Triple<Int, Int, Int>,
+    val avatarB64: String? = null,
+    val avatarCosmetic: String = "none",
 )
 
 data class KillaSnapshot(
@@ -81,6 +100,7 @@ data class KillaSnapshot(
     val authUsername: String = "",
     val authSessionToken: String = "",
     val serverName: String = "",
+    val serverIconB64: String? = null,
     val myUserId: Long? = null,
     val rttMs: Float = 0f,
     val monthEgressBytes: Long = 0L,
@@ -149,6 +169,8 @@ fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
                         spotifyTrack = if (spPlaying) spTrack else null,
                         spotifyArtist = if (spPlaying) spArtist else null,
                         accentRgb = rgb,
+                        avatarB64 = if (u.isNull("avatar_b64")) null else u.optString("avatar_b64", "").takeIf { it.isNotBlank() },
+                        avatarCosmetic = u.optString("avatar_cosmetic", "None"),
                     )
                 )
             }
@@ -165,7 +187,14 @@ fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
                 } else {
                     Triple(120, 130, 140)
                 }
-                offline.add(KillaOfflineMember(m.optString("name", "User"), rgb))
+                offline.add(
+                    KillaOfflineMember(
+                        name = m.optString("name", "User"),
+                        accentRgb = rgb,
+                        avatarB64 = if (m.isNull("avatar_b64")) null else m.optString("avatar_b64", "").takeIf { it.isNotBlank() },
+                        avatarCosmetic = m.optString("avatar_cosmetic", "None"),
+                    )
+                )
             }
         }
 
@@ -208,6 +237,7 @@ fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
             authUsername = root.optString("auth_username", ""),
             authSessionToken = root.optString("auth_session_token", ""),
             serverName = root.optString("server_name", "Killa Kiwi HQ"),
+            serverIconB64 = if (root.isNull("server_icon_b64")) null else root.optString("server_icon_b64", "").takeIf { it.isNotBlank() },
             myUserId = if (root.isNull("my_user_id")) null else root.optLong("my_user_id"),
             rttMs = root.optDouble("rtt_ms", 0.0).toFloat(),
             monthEgressBytes = stats?.optLong("month_egress_bytes", 0L) ?: 0L,

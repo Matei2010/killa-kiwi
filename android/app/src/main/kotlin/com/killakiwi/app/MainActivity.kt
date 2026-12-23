@@ -3,13 +3,23 @@ package com.killakiwi.app
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Bundle
+import android.util.Base64
+import android.util.LruCache
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -23,21 +33,34 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private const val DEFAULT_INVITE =
     "killa://92.5.113.142:7777/killa-4a9178d33b96947bf0ce9f0e#0pWglIeiBR2EWvMlWji9BzRFylYrMhLbXiZSbhUSINs"
@@ -47,7 +70,292 @@ data class SavedServerEntry(
     val name: String,
     val inviteUrl: String,
     val sessionToken: String = "",
+    val iconB64: String? = null,
 )
+
+private val COSMETICS_LIST = listOf(
+    "none" to "None",
+    "kiwi_halo" to "Kiwi Halo",
+    "crimson_flame" to "Crimson Aura",
+    "gold_crown" to "Royal Crown",
+    "cyber_neon" to "Cyber Neon",
+    "lightning_arc" to "High Voltage",
+    "frost_crystal" to "Nordic Frost",
+    "cat_ears" to "Cyber Ears",
+    "devil_horns" to "Killa Horns",
+    "galaxy_orbit" to "Galaxy Orbit",
+)
+
+private fun normalizeCosmeticKey(raw: String?): String {
+    return when (raw?.trim()?.lowercase()?.replace("_", "") ?: "none") {
+        "kiwihalo" -> "kiwi_halo"
+        "crimsonflame" -> "crimson_flame"
+        "goldcrown" -> "gold_crown"
+        "cyberneon" -> "cyber_neon"
+        "lightningarc" -> "lightning_arc"
+        "frostcrystal" -> "frost_crystal"
+        "catears" -> "cat_ears"
+        "devilhorns" -> "devil_horns"
+        "galaxyorbit" -> "galaxy_orbit"
+        else -> "none"
+    }
+}
+
+private val BITMAP_CACHE = LruCache<Int, ImageBitmap>(64)
+
+private fun decodeB64Bitmap(b64: String?): ImageBitmap? {
+    val clean = b64?.trim() ?: return null
+    if (clean.isEmpty()) return null
+    val key = clean.hashCode()
+    BITMAP_CACHE.get(key)?.let { return it }
+    return try {
+        val bytes = Base64.decode(clean, Base64.DEFAULT)
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val img = bmp.asImageBitmap()
+        BITMAP_CACHE.put(key, img)
+        img
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+private fun encodeUriToAvatarB64(ctx: Context, uri: Uri): String? {
+    return try {
+        val raw = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
+        val side = minOf(raw.width, raw.height).coerceAtLeast(1)
+        val x = (raw.width - side) / 2
+        val y = (raw.height - side) / 2
+        val square = Bitmap.createBitmap(raw, x, y, side, side)
+        val scaled = Bitmap.createScaledBitmap(square, 128, 128, true)
+        val baos = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 84, baos)
+        Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+@Composable
+private fun KillaAvatar(
+    name: String,
+    accentRgb: Triple<Int, Int, Int>,
+    avatarB64: String?,
+    cosmetic: String,
+    size: Dp,
+    presence: String? = null,
+    cutoutBg: Color = Color.Black,
+) {
+    val cosKey = normalizeCosmeticKey(cosmetic)
+    val bmp = remember(avatarB64) { decodeB64Bitmap(avatarB64) }
+    val boxSize = if (cosKey != "none") size + 12.dp else size + 4.dp
+    val dotCol = when (presence?.lowercase()) {
+        "away" -> Color(0xFFF59E0B)
+        "donotdisturb", "dnd" -> Color(0xFFEF4444)
+        "offline" -> Color(0xFF6B7280)
+        null -> null
+        else -> Color(0xFF22C55E)
+    }
+
+    Box(modifier = Modifier.size(boxSize), contentAlignment = Alignment.Center) {
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(Color(accentRgb.first, accentRgb.second, accentRgb.third)),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp,
+                    contentDescription = name,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Text(
+                    name.take(1).uppercase(),
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White,
+                    fontSize = (size.value * 0.44f).sp,
+                )
+            }
+        }
+
+        if (cosKey != "none") {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val r = (size.toPx() * 0.5f)
+                val cx = this.size.width * 0.5f
+                val cy = this.size.height * 0.5f
+                val sw = (r * 0.14f).coerceIn(2f, 5f)
+                val ringR = r + sw * 0.55f
+                when (cosKey) {
+                    "kiwi_halo" -> {
+                        val kiwi = Color(0xFFA3E600)
+                        drawCircle(kiwi.copy(alpha = 0.28f), ringR + 3f, Offset(cx, cy), style = Stroke(sw))
+                        drawCircle(kiwi, ringR, Offset(cx, cy), style = Stroke(sw))
+                        for (i in 0 until 4) {
+                            val a = i * (PI / 2.0) + 0.4
+                            drawCircle(Color(0xFFECFFA0), sw * 0.9f, Offset(cx + cos(a).toFloat() * (ringR + 1.5f), cy + sin(a).toFloat() * (ringR + 1.5f)))
+                        }
+                    }
+                    "crimson_flame" -> {
+                        val crim = Color(0xFFEF233C)
+                        val orange = Color(0xFFFF7A18)
+                        drawCircle(crim.copy(alpha = 0.30f), ringR + 3.5f, Offset(cx, cy), style = Stroke(sw * 1.1f))
+                        drawCircle(crim, ringR, Offset(cx, cy), style = Stroke(sw))
+                        for (i in 0 until 5) {
+                            val a = -PI / 2.0 + (i - 2) * 0.42
+                            drawCircle(if (i % 2 == 0) orange else crim, sw * 0.85f, Offset(cx + cos(a).toFloat() * (ringR + 3f), cy + sin(a).toFloat() * (ringR + 3f)))
+                        }
+                    }
+                    "gold_crown" -> {
+                        val gold = Color(0xFFFACC15)
+                        drawCircle(gold.copy(alpha = 0.32f), ringR + 2.5f, Offset(cx, cy), style = Stroke(sw))
+                        drawCircle(gold, ringR, Offset(cx, cy), style = Stroke(sw))
+                        val cw = r * 0.72f
+                        val ch = r * 0.48f
+                        val baseY = cy - r * 0.78f
+                        val path = Path().apply {
+                            moveTo(cx - cw * 0.62f, baseY)
+                            lineTo(cx - cw * 0.78f, baseY - ch * 0.82f)
+                            lineTo(cx - cw * 0.28f, baseY - ch * 0.36f)
+                            lineTo(cx, baseY - ch * 1.05f)
+                            lineTo(cx + cw * 0.28f, baseY - ch * 0.36f)
+                            lineTo(cx + cw * 0.78f, baseY - ch * 0.82f)
+                            lineTo(cx + cw * 0.62f, baseY)
+                            close()
+                        }
+                        drawPath(path, gold)
+                        drawCircle(Color(0xFFEF233C), (r * 0.10f).coerceIn(2f, 4.5f), Offset(cx, baseY - ch * 0.34f))
+                    }
+                    "cyber_neon" -> {
+                        val topLeft = Offset(cx - ringR, cy - ringR)
+                        val arcSz = Size(ringR * 2f, ringR * 2f)
+                        drawArc(Color(0xFF22D3EE), -40f, 145f, false, topLeft, arcSz, style = Stroke(sw, cap = StrokeCap.Round))
+                        drawArc(Color(0xFFEC4899), 140f, 145f, false, topLeft, arcSz, style = Stroke(sw, cap = StrokeCap.Round))
+                    }
+                    "lightning_arc" -> {
+                        val volt = Color(0xFFFFD214)
+                        drawCircle(Color(0xFF38BDF8).copy(alpha = 0.32f), ringR + 2.5f, Offset(cx, cy), style = Stroke(sw))
+                        drawCircle(volt, ringR, Offset(cx, cy), style = Stroke(sw))
+                        for (side in listOf(-1f, 1f)) {
+                            val bx = cx + side * (ringR + 2f)
+                            val s = (r * 0.32f).coerceIn(5f, 14f)
+                            val p = Path().apply {
+                                moveTo(bx + side * s * 0.1f, cy - s)
+                                lineTo(bx - side * s * 0.35f, cy - s * 0.05f)
+                                lineTo(bx + side * s * 0.25f, cy + s * 0.05f)
+                                lineTo(bx - side * s * 0.15f, cy + s)
+                            }
+                            drawPath(p, volt, style = Stroke(sw * 0.75f, cap = StrokeCap.Round))
+                        }
+                    }
+                    "frost_crystal" -> {
+                        val ice = Color(0xFF7DD3FC)
+                        val hi = Color(0xFFE0F2FE)
+                        drawCircle(ice.copy(alpha = 0.30f), ringR + 2.5f, Offset(cx, cy), style = Stroke(sw))
+                        drawCircle(ice, ringR, Offset(cx, cy), style = Stroke(sw))
+                        val sp = (r * 0.20f).coerceIn(3f, 8f)
+                        for (i in 0 until 4) {
+                            val a = PI / 4.0 + i * (PI / 2.0)
+                            val px = cx + cos(a).toFloat() * (ringR + 1.5f)
+                            val py = cy + sin(a).toFloat() * (ringR + 1.5f)
+                            drawLine(hi, Offset(px - sp, py), Offset(px + sp, py), 2f)
+                            drawLine(hi, Offset(px, py - sp), Offset(px, py + sp), 2f)
+                        }
+                    }
+                    "cat_ears" -> {
+                        val rim = Color(0xFFF472B6)
+                        val outer = Color(0xFF202630)
+                        drawCircle(rim, ringR, Offset(cx, cy), style = Stroke(sw))
+                        for (side in listOf(-1f, 1f)) {
+                            val p = Path().apply {
+                                moveTo(cx + side * r * 0.26f, cy - r * 0.86f)
+                                lineTo(cx + side * r * 0.88f, cy - r * 1.24f)
+                                lineTo(cx + side * r * 0.84f, cy - r * 0.44f)
+                                close()
+                            }
+                            drawPath(p, outer)
+                            drawPath(p, rim, style = Stroke(sw * 0.7f))
+                        }
+                    }
+                    "devil_horns" -> {
+                        val crim = Color(0xFFEF233C)
+                        drawCircle(crim.copy(alpha = 0.30f), ringR + 2f, Offset(cx, cy), style = Stroke(sw))
+                        drawCircle(crim, ringR, Offset(cx, cy), style = Stroke(sw))
+                        for (side in listOf(-1f, 1f)) {
+                            val p = Path().apply {
+                                moveTo(cx + side * r * 0.30f, cy - r * 0.86f)
+                                lineTo(cx + side * r * 0.66f, cy - r * 1.32f)
+                                lineTo(cx + side * r * 0.92f, cy - r * 0.96f)
+                                lineTo(cx + side * r * 0.72f, cy - r * 0.56f)
+                                close()
+                            }
+                            drawPath(p, crim)
+                        }
+                    }
+                    "galaxy_orbit" -> {
+                        val purp = Color(0xFFA855F7)
+                        val sky = Color(0xFF38BDF8)
+                        drawCircle(purp.copy(alpha = 0.34f), ringR + 3f, Offset(cx, cy), style = Stroke(sw))
+                        drawCircle(purp, ringR, Offset(cx, cy), style = Stroke(sw))
+                        for (i in 0 until 3) {
+                            val a = i * (2.0 * PI / 3.0) + 0.3
+                            drawCircle(if (i == 0) sky else Color.White, sw * 0.95f, Offset(cx + cos(a).toFloat() * (ringR + 2f), cy + sin(a).toFloat() * (ringR + 2f)))
+                        }
+                    }
+                }
+            }
+        }
+
+        if (dotCol != null) {
+            Box(
+                modifier = Modifier
+                    .size((size.value * 0.32f).coerceIn(9f, 14f).dp)
+                    .align(Alignment.BottomEnd)
+                    .clip(CircleShape)
+                    .background(dotCol)
+                    .border(2.dp, cutoutBg, CircleShape)
+            )
+        }
+    }
+}
+
+@Composable
+private fun KillaServerIcon(
+    name: String,
+    iconB64: String?,
+    size: Dp,
+    bgColor: Color,
+    fgColor: Color,
+    borderColor: Color,
+) {
+    val bmp = remember(iconB64) { decodeB64Bitmap(iconB64) }
+    val initials = remember(name) {
+        val parts = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (parts.size >= 2) "${parts[0].first()}${parts[1].first()}".uppercase()
+        else name.trim().take(2).uppercase().ifBlank { "KK" }
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(initials, fontWeight = FontWeight.Bold, fontSize = (size.value * 0.36f).sp, color = fgColor)
+        }
+    }
+}
 
 private fun loadSavedServers(raw: String?, fallbackToken: String): List<SavedServerEntry> {
     val list = mutableListOf<SavedServerEntry>()
@@ -62,6 +370,7 @@ private fun loadSavedServers(raw: String?, fallbackToken: String): List<SavedSer
                         name = o.optString("name", "Server"),
                         inviteUrl = o.optString("inviteUrl", DEFAULT_INVITE),
                         sessionToken = o.optString("sessionToken", ""),
+                        iconB64 = o.optString("iconB64", "").takeIf { it.isNotBlank() },
                     )
                 )
             }
@@ -82,6 +391,7 @@ private fun saveSavedServersJson(servers: List<SavedServerEntry>): String {
                 .put("name", s.name)
                 .put("inviteUrl", s.inviteUrl)
                 .put("sessionToken", s.sessionToken)
+                .put("iconB64", s.iconB64 ?: "")
         )
     }
     return arr.toString()
@@ -181,6 +491,8 @@ fun KillaKiwiAndroidApp() {
     var savedEmail by remember { mutableStateOf(prefs.getString("auth_email", "") ?: "") }
     var savedUsername by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
     var savedSessionToken by remember { mutableStateOf(prefs.getString("session_token", "") ?: "") }
+    var myAvatarB64 by remember { mutableStateOf(prefs.getString("my_avatar_b64", "")?.takeIf { it.isNotBlank() }) }
+    var myCosmetic by remember { mutableStateOf(normalizeCosmeticKey(prefs.getString("my_cosmetic", "none"))) }
     var savedServers by remember {
         mutableStateOf(loadSavedServers(prefs.getString("saved_servers", null), savedSessionToken))
     }
@@ -212,7 +524,39 @@ fun KillaKiwiAndroidApp() {
         if (server.sessionToken.isNotBlank()) {
             KillaNative.nativeAuthResumeSession(server.inviteUrl, server.sessionToken)
         } else if (savedEmail.isNotBlank() || savedUsername.isNotBlank()) {
-            KillaNative.nativeAuthFederated(server.inviteUrl, savedEmail, savedUsername.ifBlank { "KillaMobile" })
+            KillaNative.nativeAuthFederated(
+                server.inviteUrl,
+                savedEmail,
+                savedUsername.ifBlank { "KillaMobile" },
+                myAvatarB64 ?: "",
+                myCosmetic,
+            )
+        }
+    }
+
+    fun updateMyProfile(newAvatar: String?, avatarChanged: Boolean, newCosmetic: String) {
+        val cleanCos = normalizeCosmeticKey(newCosmetic)
+        if (avatarChanged) {
+            myAvatarB64 = newAvatar?.takeIf { it.isNotBlank() }
+        }
+        myCosmetic = cleanCos
+        prefs.edit()
+            .putString("my_avatar_b64", myAvatarB64 ?: "")
+            .putString("my_cosmetic", cleanCos)
+            .apply()
+        if (KillaNative.loaded) {
+            KillaNative.nativeUpdateProfile(163, 230, 0, myAvatarB64 ?: "", avatarChanged, cleanCos)
+        }
+    }
+
+    fun updateServerIcon(newIcon: String?) {
+        val clean = newIcon?.takeIf { it.isNotBlank() }
+        val updated = savedServers.map { s ->
+            if (s.id == activeServerId) s.copy(iconB64 = clean) else s
+        }
+        persistServers(updated, activeServerId)
+        if (KillaNative.loaded) {
+            KillaNative.nativeUpdateServerIcon(clean ?: "")
         }
     }
 
@@ -271,11 +615,23 @@ fun KillaKiwiAndroidApp() {
                 }
                 if (parsed.connected && parsed.serverName.isNotBlank()) {
                     val cur = savedServers.find { it.id == activeServerId }
-                    if (cur != null && cur.name != parsed.serverName) {
+                    if (cur != null && (cur.name != parsed.serverName || cur.iconB64 != parsed.serverIconB64)) {
                         val updated = savedServers.map { s ->
-                            if (s.id == activeServerId) s.copy(name = parsed.serverName) else s
+                            if (s.id == activeServerId) s.copy(name = parsed.serverName, iconB64 = parsed.serverIconB64) else s
                         }
                         persistServers(updated, activeServerId)
+                    }
+                    val me = parsed.users.find { it.id == parsed.myUserId }
+                    if (me != null) {
+                        if (me.avatarB64 != null && myAvatarB64 == null) {
+                            myAvatarB64 = me.avatarB64
+                            prefs.edit().putString("my_avatar_b64", me.avatarB64).apply()
+                        }
+                        val srvCos = normalizeCosmeticKey(me.avatarCosmetic)
+                        if (srvCos != "none" && myCosmetic == "none") {
+                            myCosmetic = srvCos
+                            prefs.edit().putString("my_cosmetic", srvCos).apply()
+                        }
                     }
                 }
                 if (activeChannelId == null) {
@@ -377,6 +733,10 @@ fun KillaKiwiAndroidApp() {
                     },
                     savedEmail = savedEmail,
                     savedUsername = savedUsername,
+                    myAvatarB64 = myAvatarB64,
+                    myCosmetic = myCosmetic,
+                    onUpdateMyProfile = { av, changed, cos -> updateMyProfile(av, changed, cos) },
+                    onUpdateServerIcon = { ic -> updateServerIcon(ic) },
                     updateState = updateState,
                     onCheckUpdate = { triggerUpdateCheck() },
                     onInstallUpdate = { triggerUpdateInstall(it) },
@@ -858,6 +1218,10 @@ private fun ConnectedAppScaffold(
     onAddServer: (String, String) -> Unit,
     savedEmail: String,
     savedUsername: String,
+    myAvatarB64: String?,
+    myCosmetic: String,
+    onUpdateMyProfile: (String?, Boolean, String) -> Unit,
+    onUpdateServerIcon: (String?) -> Unit,
     updateState: AndroidUpdateState,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (AndroidUpdateState.Available) -> Unit,
@@ -880,13 +1244,26 @@ private fun ConnectedAppScaffold(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column {
-                        Text(snapshot.serverName, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = pal.text)
-                        Text(
-                            "${snapshot.rttMs.toInt()} ms · ${snapshot.users.size} online · E2EE",
-                            fontSize = 11.sp,
-                            color = pal.accent,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        KillaServerIcon(
+                            name = snapshot.serverName,
+                            iconB64 = snapshot.serverIconB64,
+                            size = 34.dp,
+                            bgColor = pal.card,
+                            fgColor = pal.accent,
+                            borderColor = pal.border,
                         )
+                        Column {
+                            Text(snapshot.serverName, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = pal.text)
+                            Text(
+                                "${snapshot.rttMs.toInt()} ms · ${snapshot.users.size} online · E2EE",
+                                fontSize = 11.sp,
+                                color = pal.accent,
+                            )
+                        }
                     }
                     Box(
                         modifier = Modifier
@@ -945,6 +1322,8 @@ private fun ConnectedAppScaffold(
                     channel = snapshot.channels.find { it.id == activeChannelId }
                         ?: snapshot.channels.firstOrNull { !it.isVoice },
                     messages = snapshot.messagesByChannel[activeChannelId].orEmpty(),
+                    users = snapshot.users,
+                    offline = snapshot.offlineMembers,
                     onSend = { text ->
                         if (KillaNative.loaded) {
                             KillaNative.nativeSendMessage(activeChannelId, text, true)
@@ -978,6 +1357,10 @@ private fun ConnectedAppScaffold(
                     inviteLink = inviteLink,
                     savedEmail = savedEmail,
                     savedUsername = savedUsername,
+                    myAvatarB64 = myAvatarB64,
+                    myCosmetic = myCosmetic,
+                    onUpdateMyProfile = onUpdateMyProfile,
+                    onUpdateServerIcon = onUpdateServerIcon,
                     updateState = updateState,
                     onCheckUpdate = onCheckUpdate,
                     onInstallUpdate = onInstallUpdate,
@@ -994,6 +1377,8 @@ private fun ChatTab(
     pal: KillaThemeColors,
     channel: KillaChannel?,
     messages: List<KillaMessage>,
+    users: List<KillaUser>,
+    offline: List<KillaOfflineMember>,
     onSend: (String) -> Unit,
 ) {
     var draft by remember { mutableStateOf("") }
@@ -1034,6 +1419,8 @@ private fun ChatTab(
             contentPadding = PaddingValues(vertical = 10.dp),
         ) {
             items(messages, key = { it.id }) { m ->
+                val authorUser = users.find { it.id == m.authorId || it.name.equals(m.authorName, ignoreCase = true) }
+                val authorOff = if (authorUser == null) offline.find { it.name.equals(m.authorName, ignoreCase = true) } else null
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1042,19 +1429,14 @@ private fun ChatTab(
                         .padding(12.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(pal.accent),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            m.authorName.take(1).uppercase(),
-                            fontWeight = FontWeight.Bold,
-                            color = if (pal.isLight) Color.White else pal.bg,
-                        )
-                    }
+                    KillaAvatar(
+                        name = m.authorName,
+                        accentRgb = authorUser?.accentRgb ?: authorOff?.accentRgb ?: Triple(163, 230, 0),
+                        avatarB64 = authorUser?.avatarB64 ?: authorOff?.avatarB64,
+                        cosmetic = authorUser?.avatarCosmetic ?: authorOff?.avatarCosmetic ?: "none",
+                        size = 34.dp,
+                        cutoutBg = pal.panel,
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1149,19 +1531,31 @@ private fun ChannelsTab(
                 }
             }
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 savedServers.forEach { srv ->
                     val active = srv.id == activeServerId
-                    Box(
+                    Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(10.dp))
                             .background(if (active) pal.accent else pal.panel)
                             .border(1.dp, if (active) pal.accent else pal.border, RoundedCornerShape(10.dp))
                             .clickable { if (!active) onSwitchServer(srv) }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        KillaServerIcon(
+                            name = srv.name,
+                            iconB64 = srv.iconB64,
+                            size = 24.dp,
+                            bgColor = if (active) pal.bg.copy(alpha = 0.25f) else pal.card,
+                            fgColor = if (active) (if (pal.isLight) Color.White else pal.bg) else pal.accent,
+                            borderColor = if (active) pal.bg.copy(alpha = 0.2f) else pal.border,
+                        )
                         Text(
                             srv.name,
                             fontSize = 12.sp,
@@ -1362,12 +1756,6 @@ private fun MembersTab(
             Text("ONLINE — ${users.size}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
         }
         items(users, key = { it.id }) { u ->
-            val dotCol = when (u.presence.lowercase()) {
-                "away" -> Color(0xFFF59E0B)
-                "donotdisturb", "dnd" -> Color(0xFFEF4444)
-                "offline" -> Color(0xFF6B7280)
-                else -> Color(0xFF22C55E)
-            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1377,25 +1765,15 @@ private fun MembersTab(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Box(modifier = Modifier.size(36.dp)) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(Color(u.accentRgb.first, u.accentRgb.second, u.accentRgb.third)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(u.name.take(1).uppercase(), fontWeight = FontWeight.Bold, color = Color.Black)
-                    }
-                    Box(
-                        modifier = Modifier
-                            .size(11.dp)
-                            .align(Alignment.BottomEnd)
-                            .clip(CircleShape)
-                            .background(dotCol)
-                            .border(2.dp, pal.panel, CircleShape)
-                    )
-                }
+                KillaAvatar(
+                    name = u.name,
+                    accentRgb = u.accentRgb,
+                    avatarB64 = u.avatarB64,
+                    cosmetic = u.avatarCosmetic,
+                    size = 34.dp,
+                    presence = u.presence,
+                    cutoutBg = pal.panel,
+                )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(u.name, fontWeight = FontWeight.Bold, color = pal.text, fontSize = 14.sp)
                     if (!u.gameName.isNullOrBlank()) {
@@ -1430,15 +1808,15 @@ private fun MembersTab(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(CircleShape)
-                            .background(pal.border),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(m.name.take(1).uppercase(), color = pal.textDim, fontWeight = FontWeight.Bold)
-                    }
+                    KillaAvatar(
+                        name = m.name,
+                        accentRgb = m.accentRgb,
+                        avatarB64 = m.avatarB64,
+                        cosmetic = m.avatarCosmetic,
+                        size = 30.dp,
+                        presence = "offline",
+                        cutoutBg = pal.panel,
+                    )
                     Text(m.name, color = pal.textDim, fontSize = 13.sp)
                 }
             }
@@ -1455,6 +1833,10 @@ private fun SettingsTab(
     inviteLink: String,
     savedEmail: String,
     savedUsername: String,
+    myAvatarB64: String?,
+    myCosmetic: String,
+    onUpdateMyProfile: (String?, Boolean, String) -> Unit,
+    onUpdateServerIcon: (String?) -> Unit,
     updateState: AndroidUpdateState,
     onCheckUpdate: () -> Unit,
     onInstallUpdate: (AndroidUpdateState.Available) -> Unit,
@@ -1462,6 +1844,20 @@ private fun SettingsTab(
     onSignOut: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            encodeUriToAvatarB64(ctx, uri)?.let { b64 ->
+                onUpdateMyProfile(b64, true, myCosmetic)
+            }
+        }
+    }
+    val serverIconPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            encodeUriToAvatarB64(ctx, uri)?.let { b64 ->
+                onUpdateServerIcon(b64)
+            }
+        }
+    }
     val usedGb = snapshot.monthEgressBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
     val quotaGb = (snapshot.monthQuotaBytes.coerceAtLeast(1L)).toDouble() / (1024.0 * 1024.0 * 1024.0)
 
@@ -1472,6 +1868,148 @@ private fun SettingsTab(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        // Profile Picture & Icon Cosmetics Studio
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(pal.panel)
+                .border(1.dp, pal.border, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("PROFILE PICTURE & ICON COSMETICS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                KillaAvatar(
+                    name = savedUsername.ifBlank { "Member" },
+                    accentRgb = Triple(163, 230, 0),
+                    avatarB64 = myAvatarB64,
+                    cosmetic = myCosmetic,
+                    size = 54.dp,
+                    presence = "online",
+                    cutoutBg = pal.panel,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        savedUsername.ifBlank { "Member" },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        color = pal.text,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { avatarPicker.launch("image/*") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = pal.accent,
+                                contentColor = if (pal.isLight) Color.White else pal.bg,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("📷 Attach Picture", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if (!myAvatarB64.isNullOrBlank()) {
+                            OutlinedButton(
+                                onClick = { onUpdateMyProfile(null, true, myCosmetic) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("Remove", fontSize = 11.sp, color = pal.crimson)
+                            }
+                        }
+                    }
+                }
+            }
+            Text("ICON COSMETIC", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                COSMETICS_LIST.forEach { (cosId, cosLabel) ->
+                    val sel = normalizeCosmeticKey(myCosmetic) == cosId
+                    Column(
+                        modifier = Modifier
+                            .width(88.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (sel) pal.accent.copy(alpha = 0.16f) else pal.card)
+                            .border(1.5.dp, if (sel) pal.accent else pal.border, RoundedCornerShape(10.dp))
+                            .clickable { onUpdateMyProfile(myAvatarB64, false, cosId) }
+                            .padding(vertical = 8.dp, horizontal = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        KillaAvatar(
+                            name = savedUsername.ifBlank { "K" },
+                            accentRgb = Triple(163, 230, 0),
+                            avatarB64 = myAvatarB64,
+                            cosmetic = cosId,
+                            size = 32.dp,
+                            cutoutBg = pal.card,
+                        )
+                        Text(
+                            cosLabel,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (sel) pal.accent else pal.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Server Profile Picture Card
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(pal.panel)
+                .border(1.dp, pal.border, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text("SERVER PROFILE PICTURE", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                KillaServerIcon(
+                    name = snapshot.serverName,
+                    iconB64 = snapshot.serverIconB64,
+                    size = 44.dp,
+                    bgColor = pal.card,
+                    fgColor = pal.accent,
+                    borderColor = pal.border,
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(snapshot.serverName, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = pal.text)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { serverIconPicker.launch("image/*") },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = pal.accent,
+                                contentColor = if (pal.isLight) Color.White else pal.bg,
+                            ),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Text("📷 Server Picture", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                        if (!snapshot.serverIconB64.isNullOrBlank()) {
+                            OutlinedButton(
+                                onClick = { onUpdateServerIcon(null) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("Remove", fontSize = 11.sp, color = pal.crimson)
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxWidth()

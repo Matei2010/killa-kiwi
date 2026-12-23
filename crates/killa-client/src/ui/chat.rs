@@ -4,7 +4,7 @@ use killa_protocol::ClientMsg;
 
 use crate::app::KillaApp;
 use crate::net::NetCommand;
-use crate::theme::{draw_avatar_circle, icon_button, paint_icon, pill_badge, UiIcon};
+use crate::theme::{draw_avatar_styled, icon_button, paint_icon, pill_badge, UiIcon};
 
 const QUICK_REACTIONS: &[&str] = &["🥝", "💀", "🦋", "⚡", "🔥", "😂"];
 
@@ -160,12 +160,18 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 });
             }
             for msg in &messages {
-                let author_accent = app
+                let (author_accent, author_avatar, author_cosmetic) = app
                     .users
                     .iter()
-                    .find(|u| u.id == msg.author_id)
-                    .map(|u| u.accent_color)
-                    .unwrap_or([163, 230, 0]);
+                    .find(|u| u.id == msg.author_id || u.name.eq_ignore_ascii_case(&msg.author_name))
+                    .map(|u| (u.accent_color, u.avatar_b64.as_deref(), u.avatar_cosmetic))
+                    .or_else(|| {
+                        app.offline_members
+                            .iter()
+                            .find(|m| m.name.eq_ignore_ascii_case(&msg.author_name))
+                            .map(|m| (m.accent_color, m.avatar_b64.as_deref(), m.avatar_cosmetic))
+                    })
+                    .unwrap_or(([163, 230, 0], None, killa_protocol::AvatarCosmetic::None));
                 let display_text = if msg.encrypted {
                     app.room_cipher
                         .as_ref()
@@ -193,12 +199,16 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
-                            draw_avatar_circle(
+                            draw_avatar_styled(
                                 ui,
                                 &msg.author_name,
                                 author_accent,
-                                15.0,
+                                author_avatar,
+                                author_cosmetic,
+                                16.0,
                                 false,
+                                None,
+                                pal.panel,
                                 &pal,
                             );
                             ui.add_space(4.0);

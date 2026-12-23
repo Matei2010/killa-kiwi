@@ -2,10 +2,10 @@ use egui::{CornerRadius, RichText, Stroke, TextureHandle};
 use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use killa_media::CaptureSource;
 use killa_protocol::{
-    ActivityInfo, AudioReceiverConfig, AudioSenderConfig, ChannelId, ChannelInfo, ChannelKind,
-    ChatMessage, ClientMsg, IdentityKeyPair, InviteLink, MessageId, NetworkConfig, OfflineMember,
-    PresenceStatus, RoomCipher, ServerMsg, ServerStats, SoundboardClipInfo, ThemePreset, UserId,
-    UserInfo, VideoReceiverConfig, VideoSenderConfig,
+    ActivityInfo, AudioReceiverConfig, AudioSenderConfig, AvatarCosmetic, ChannelId, ChannelInfo,
+    ChannelKind, ChatMessage, ClientMsg, IdentityKeyPair, InviteLink, MessageId, NetworkConfig,
+    OfflineMember, PresenceStatus, RoomCipher, ServerMsg, ServerStats, SoundboardClipInfo,
+    ThemePreset, UserId, UserInfo, VideoReceiverConfig, VideoSenderConfig,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -38,6 +38,8 @@ pub struct SavedServer {
     pub is_local_hosted: bool,
     #[serde(default)]
     pub local_port: u16,
+    #[serde(default)]
+    pub icon_b64: Option<String>,
 }
 
 impl SavedServer {
@@ -49,6 +51,7 @@ impl SavedServer {
             session_token: String::new(),
             is_local_hosted: false,
             local_port: 7777,
+            icon_b64: None,
         }
     }
 
@@ -117,6 +120,10 @@ struct ClientPrefs {
     saved_servers: Vec<SavedServer>,
     #[serde(default)]
     active_server_id: String,
+    #[serde(default)]
+    my_avatar_b64: Option<String>,
+    #[serde(default)]
+    my_avatar_cosmetic: AvatarCosmetic,
 }
 
 fn default_master_output_volume() -> f32 {
@@ -191,6 +198,7 @@ pub struct KillaApp {
     pub status_error: Option<String>,
     pub connected: bool,
     pub server_name: String,
+    pub server_icon_b64: Option<String>,
     pub active_invite: Option<InviteLink>,
     pub net: Option<NetHandle>,
     pub local_server_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -204,6 +212,7 @@ pub struct KillaApp {
     pub host_server_name_draft: String,
     pub host_server_port_draft: String,
     pub host_server_public_host_draft: String,
+    pub host_server_icon_draft: Option<String>,
 
     // Identity & E2EE
     pub identity_keys: IdentityKeyPair,
@@ -211,6 +220,8 @@ pub struct KillaApp {
     pub e2ee_enabled: bool,
     pub my_user_id: Option<UserId>,
     pub my_accent: [u8; 3],
+    pub my_avatar_b64: Option<String>,
+    pub my_avatar_cosmetic: AvatarCosmetic,
 
     // Channels, users & chat
     pub channels: Vec<ChannelInfo>,
@@ -411,6 +422,18 @@ impl KillaApp {
             .filter(|id| !id.is_empty() && saved_servers.iter().any(|s| &s.id == id))
             .unwrap_or_else(|| saved_servers[0].id.clone());
         let my_accent = ui_custom.avatar_rgb;
+        let my_avatar_b64 = saved
+            .as_ref()
+            .and_then(|p| p.my_avatar_b64.clone())
+            .filter(|s| !s.trim().is_empty());
+        let my_avatar_cosmetic = saved
+            .as_ref()
+            .map(|p| p.my_avatar_cosmetic)
+            .unwrap_or(AvatarCosmetic::None);
+        let initial_server_icon = saved_servers
+            .iter()
+            .find(|s| s.id == active_server_id)
+            .and_then(|s| s.icon_b64.clone());
 
         install_system_fallback_fonts(&cc.egui_ctx);
         KillaPalette::for_preset_with_custom(theme, &ui_custom)
@@ -465,6 +488,7 @@ impl KillaApp {
             status_error: None,
             connected: false,
             server_name: "Killa Kiwi HQ".into(),
+            server_icon_b64: initial_server_icon,
             active_invite: None,
             net: None,
             local_server_shutdown: None,
@@ -478,11 +502,14 @@ impl KillaApp {
             host_server_name_draft: "My Killa Squad".into(),
             host_server_port_draft: "7778".into(),
             host_server_public_host_draft: "127.0.0.1".into(),
+            host_server_icon_draft: None,
             identity_keys: IdentityKeyPair::generate(),
             room_cipher: None,
             e2ee_enabled: true,
             my_user_id: None,
             my_accent,
+            my_avatar_b64,
+            my_avatar_cosmetic,
             channels: Vec::new(),
             users: Vec::new(),
             offline_members: Vec::new(),
@@ -563,8 +590,13 @@ impl KillaApp {
                 Some("chat") => AppTab::Chat,
                 Some("soundboard") | Some("sfx") => AppTab::Soundboard,
                 Some("settings") => AppTab::Settings,
+                Some("profile") => {
+                    app.settings_tab = SettingsTab::SecurityAndTheme;
+                    AppTab::Settings
+                }
                 _ => AppTab::Stage,
             };
+            app.my_avatar_cosmetic = AvatarCosmetic::GoldCrown;
             app.my_user_id = Some(1);
             app.my_voice_channel = Some(2);
             app.active_text_channel = Some(1);
@@ -629,6 +661,8 @@ impl KillaApp {
                     streaming: None,
                     hw_caps: app.media.hw_caps.clone(),
                     accent_color: [163, 230, 0],
+                    avatar_b64: app.my_avatar_b64.clone(),
+                    avatar_cosmetic: AvatarCosmetic::GoldCrown,
                     network: NetworkConfig::default(),
                     presence: PresenceStatus::Online,
                     custom_status: "Grinding Ranked".into(),
@@ -653,6 +687,8 @@ impl KillaApp {
                     streaming: Some(st_cfg),
                     hw_caps: app.media.hw_caps.clone(),
                     accent_color: [230, 40, 40],
+                    avatar_b64: None,
+                    avatar_cosmetic: AvatarCosmetic::CyberNeon,
                     network: NetworkConfig::default(),
                     presence: PresenceStatus::Away,
                     custom_status: String::new(),
@@ -670,6 +706,8 @@ impl KillaApp {
                 name: "Alex".into(),
                 accent_color: [96, 165, 250],
                 last_seen_unix_ms: now_ms - 3600_000,
+                avatar_b64: None,
+                avatar_cosmetic: AvatarCosmetic::FrostCrystal,
             }];
             app.local_activity = LocalActivitySnapshot {
                 detected_game: Some("VALORANT".into()),
@@ -753,6 +791,8 @@ impl KillaApp {
             auth_session_token: self.auth_session_token.clone(),
             saved_servers: self.saved_servers.clone(),
             active_server_id: self.active_server_id.clone(),
+            my_avatar_b64: self.my_avatar_b64.clone(),
+            my_avatar_cosmetic: self.my_avatar_cosmetic,
         };
         if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
             let _ = std::fs::write(path, json);
@@ -834,17 +874,108 @@ impl KillaApp {
 
     pub fn push_avatar_color(&mut self) {
         self.my_accent = self.ui_custom.avatar_rgb;
+        self.push_profile_update(false);
+    }
+
+    pub fn push_profile_update(&mut self, include_avatar: bool) {
         if let Some(my_id) = self.my_user_id {
             if let Some(me) = self.users.iter_mut().find(|u| u.id == my_id) {
                 me.accent_color = self.my_accent;
+                if include_avatar {
+                    me.avatar_b64 = self.my_avatar_b64.clone();
+                }
+                me.avatar_cosmetic = self.my_avatar_cosmetic;
             }
         }
         if let Some(net) = &self.net {
             net.send_ctrl(ClientMsg::UpdateProfile {
                 accent_color: self.my_accent,
+                avatar_b64: if include_avatar {
+                    Some(self.my_avatar_b64.clone().unwrap_or_default())
+                } else {
+                    None
+                },
+                avatar_cosmetic: Some(self.my_avatar_cosmetic),
             });
         }
         self.save_prefs();
+    }
+
+    pub fn pick_and_upload_my_avatar(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose Your Profile Picture")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .pick_file()
+        {
+            match crate::theme::encode_image_file_to_avatar_b64(&path) {
+                Ok(b64) => {
+                    self.my_avatar_b64 = Some(b64);
+                    self.push_profile_update(true);
+                    self.push_toast("Profile picture updated!");
+                }
+                Err(e) => {
+                    self.push_toast(format!("Could not load image: {e}"));
+                }
+            }
+        }
+    }
+
+    pub fn clear_my_avatar(&mut self) {
+        self.my_avatar_b64 = None;
+        self.push_profile_update(true);
+        self.push_toast("Profile picture removed.");
+    }
+
+    pub fn set_my_cosmetic(&mut self, cosmetic: AvatarCosmetic) {
+        self.my_avatar_cosmetic = cosmetic;
+        self.push_profile_update(false);
+    }
+
+    pub fn pick_and_upload_server_icon(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose Server Profile Picture")
+            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .pick_file()
+        {
+            match crate::theme::encode_image_file_to_avatar_b64(&path) {
+                Ok(b64) => {
+                    self.server_icon_b64 = Some(b64.clone());
+                    if let Some(srv) = self
+                        .saved_servers
+                        .iter_mut()
+                        .find(|s| s.id == self.active_server_id)
+                    {
+                        srv.icon_b64 = Some(b64.clone());
+                    }
+                    if let Some(net) = &self.net {
+                        net.send_ctrl(ClientMsg::UpdateServerIcon {
+                            icon_b64: Some(b64),
+                        });
+                    }
+                    self.save_prefs();
+                    self.push_toast("Server profile picture updated!");
+                }
+                Err(e) => {
+                    self.push_toast(format!("Could not load server picture: {e}"));
+                }
+            }
+        }
+    }
+
+    pub fn clear_server_icon(&mut self) {
+        self.server_icon_b64 = None;
+        if let Some(srv) = self
+            .saved_servers
+            .iter_mut()
+            .find(|s| s.id == self.active_server_id)
+        {
+            srv.icon_b64 = None;
+        }
+        if let Some(net) = &self.net {
+            net.send_ctrl(ClientMsg::UpdateServerIcon { icon_b64: None });
+        }
+        self.save_prefs();
+        self.push_toast("Server profile picture removed.");
     }
 
     pub fn push_toast(&mut self, msg: impl Into<String>) {
@@ -1051,6 +1182,7 @@ impl KillaApp {
         self.active_server_id = srv.id.clone();
         self.invite_input = srv.invite_url.clone();
         self.server_name = srv.name.clone();
+        self.server_icon_b64 = srv.icon_b64.clone();
         self.my_user_id = None;
         self.my_voice_channel = None;
         self.channels.clear();
@@ -1076,6 +1208,8 @@ impl KillaApp {
                 email: self.auth_email.trim().to_string(),
                 username: self.username.trim().to_string(),
                 accent_color: self.my_accent,
+                avatar_b64: self.my_avatar_b64.clone(),
+                avatar_cosmetic: self.my_avatar_cosmetic,
                 pubkey: self.identity_keys.public_bytes(),
                 hw_caps: self.media.hw_caps.clone(),
             }
@@ -1118,6 +1252,7 @@ impl KillaApp {
             session_token: String::new(),
             is_local_hosted: false,
             local_port: parsed.port,
+            icon_b64: None,
         });
         self.save_prefs();
         self.show_server_modal = false;
@@ -1172,6 +1307,11 @@ impl KillaApp {
         };
         match self.rt.block_on(killa_server::start_server(opts)) {
             Ok(running) => {
+                let draft_icon = self.host_server_icon_draft.take();
+                if let Some(ref ic) = draft_icon {
+                    let _ = running.state.db.set_server_icon(Some(ic));
+                    *running.state.server_icon_b64.write() = Some(ic.clone());
+                }
                 let url = running.invite.format_url();
                 let id = format!("hosted-{slug}-{port}");
                 self.hosted_servers.insert(id.clone(), running.shutdown_tx);
@@ -1180,6 +1320,9 @@ impl KillaApp {
                     existing.invite_url = url.clone();
                     existing.is_local_hosted = true;
                     existing.local_port = port;
+                    if draft_icon.is_some() {
+                        existing.icon_b64 = draft_icon.clone();
+                    }
                 } else {
                     self.saved_servers.push(SavedServer {
                         id: id.clone(),
@@ -1188,6 +1331,7 @@ impl KillaApp {
                         session_token: String::new(),
                         is_local_hosted: true,
                         local_port: port,
+                        icon_b64: draft_icon,
                     });
                 }
                 if let Ok(mut cb) = arboard::Clipboard::new() {
@@ -1731,6 +1875,7 @@ impl KillaApp {
                 stats,
                 update_repo,
                 offline_members,
+                server_icon_b64,
                 ..
             } => {
                 self.connected = true;
@@ -1744,13 +1889,34 @@ impl KillaApp {
                     .find(|s| s.id == self.active_server_id)
                 {
                     srv.name = server_name.clone();
+                    srv.icon_b64 = server_icon_b64.clone();
                 }
                 self.server_name = server_name;
+                self.server_icon_b64 = server_icon_b64;
                 self.channels = channels;
                 self.users = users;
                 self.offline_members = offline_members;
                 self.soundboard_clips = soundboard;
                 self.server_stats = stats;
+                // Hydrate or sync avatar & cosmetic between local prefs and server DB!
+                let mut should_push_local_profile = false;
+                if let Some(me) = self.users.iter().find(|u| u.id == user_id).cloned() {
+                    if me.avatar_b64.is_some() {
+                        self.my_avatar_b64 = me.avatar_b64;
+                    } else if self.my_avatar_b64.is_some() {
+                        should_push_local_profile = true;
+                    }
+                    if me.avatar_cosmetic != AvatarCosmetic::None {
+                        self.my_avatar_cosmetic = me.avatar_cosmetic;
+                    } else if self.my_avatar_cosmetic != AvatarCosmetic::None {
+                        should_push_local_profile = true;
+                    }
+                }
+                if should_push_local_profile {
+                    self.push_profile_update(self.my_avatar_b64.is_some());
+                } else {
+                    self.save_prefs();
+                }
                 self.sync_media_runtime();
                 self.last_presence_sent = None;
                 self.push_presence_if_needed(true);
@@ -1798,6 +1964,22 @@ impl KillaApp {
                 if self.wait_for_video_screenshot.is_some() {
                     self.active_tab = AppTab::Stage;
                 }
+            }
+            ServerMsg::ServerUpdated {
+                server_name,
+                server_icon_b64,
+            } => {
+                self.server_name = server_name.clone();
+                self.server_icon_b64 = server_icon_b64.clone();
+                if let Some(srv) = self
+                    .saved_servers
+                    .iter_mut()
+                    .find(|s| s.id == self.active_server_id)
+                {
+                    srv.name = server_name;
+                    srv.icon_b64 = server_icon_b64;
+                }
+                self.save_prefs();
             }
             ServerMsg::Error { message } => self.push_toast(format!("Server error: {message}")),
             ServerMsg::ChannelCreated(ch) => self.channels.push(ch),
@@ -2113,6 +2295,41 @@ impl eframe::App for KillaApp {
                                             .hint_text("127.0.0.1 or your IP"),
                                     );
                                 });
+                            });
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let (ic_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(38.0), egui::Sense::hover());
+                                crate::theme::draw_server_icon_into(
+                                    ui.painter(),
+                                    ui.ctx(),
+                                    ic_rect,
+                                    self.host_server_icon_draft.as_deref(),
+                                    "SV",
+                                    pal.card,
+                                    pal.text_dim,
+                                    10,
+                                );
+                                ui.painter().rect_stroke(
+                                    ic_rect,
+                                    CornerRadius::same(10),
+                                    Stroke::new(1.0, pal.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                if ui.button("📷 Choose Server Picture").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_title("Choose Server Profile Picture")
+                                        .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+                                        .pick_file()
+                                    {
+                                        match crate::theme::encode_image_file_to_avatar_b64(&path) {
+                                            Ok(b64) => self.host_server_icon_draft = Some(b64),
+                                            Err(e) => self.push_toast(format!("Image error: {e}")),
+                                        }
+                                    }
+                                }
+                                if self.host_server_icon_draft.is_some() && ui.small_button("✕").clicked() {
+                                    self.host_server_icon_draft = None;
+                                }
                             });
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {

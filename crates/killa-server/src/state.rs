@@ -109,6 +109,7 @@ impl Default for ServerMetrics {
 
 pub struct ServerState {
     pub server_name: String,
+    pub server_icon_b64: RwLock<Option<String>>,
     pub invite_token: String,
     pub max_upload_mb: u64,
     pub egress_quota_bytes: u64,
@@ -154,8 +155,10 @@ impl ServerState {
             ),
             ..ServerMetrics::default()
         };
+        let initial_icon = db.get_server_icon();
         Arc::new(Self {
             server_name,
+            server_icon_b64: RwLock::new(initial_icon),
             invite_token,
             max_upload_mb,
             egress_quota_bytes,
@@ -206,6 +209,8 @@ impl ServerState {
                     name: a.username,
                     accent_color: a.accent_color,
                     last_seen_unix_ms: a.last_seen_unix_ms,
+                    avatar_b64: a.avatar_b64,
+                    avatar_cosmetic: a.avatar_cosmetic,
                 })
                 .collect();
             list.sort_by(|a, b| b.last_seen_unix_ms.cmp(&a.last_seen_unix_ms));

@@ -4,9 +4,9 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use killa_protocol::{
-    ActivityInfo, ChannelId, ChannelInfo, ChannelKind, ChatMessage, ClientMsg,
+    ActivityInfo, AvatarCosmetic, ChannelId, ChannelInfo, ChannelKind, ChatMessage, ClientMsg,
     HardwareCapabilities, IdentityKeyPair, InviteLink, OfflineMember, PresenceStatus, RoomCipher,
-    ServerMsg, ServerStats, UserId, UserInfo, MAX_CONTROL_MSG_BYTES, QUIC_ALPN,
+    ServerMsg, ServerStats, UserId, UserInfo, MAX_AVATAR_B64_LEN, MAX_CONTROL_MSG_BYTES, QUIC_ALPN,
 };
 use parking_lot::Mutex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -33,6 +33,7 @@ struct AndroidUiSnapshot {
     auth_username: String,
     auth_session_token: String,
     server_name: String,
+    server_icon_b64: Option<String>,
     my_user_id: Option<UserId>,
     rtt_ms: f32,
     server_stats: ServerStats,
@@ -284,6 +285,7 @@ fn apply_server_msg(
             users,
             stats,
             offline_members,
+            server_icon_b64,
             ..
         } => {
             st.connected = true;
@@ -293,6 +295,7 @@ fn apply_server_msg(
             st.auth_stage = "signin".into();
             st.my_user_id = Some(user_id);
             st.server_name = server_name;
+            st.server_icon_b64 = server_icon_b64;
             for ch in &channels {
                 if ch.kind == ChannelKind::Text {
                     let _ = cmd_tx.send(CtrlCmd::Send(ClientMsg::FetchHistory {
@@ -312,6 +315,13 @@ fn apply_server_msg(
             st.server_stats = stats;
             st.offline_members = offline_members;
             st.messages_by_channel.clear();
+        }
+        ServerMsg::ServerUpdated {
+            server_name,
+            server_icon_b64,
+        } => {
+            st.server_name = server_name;
+            st.server_icon_b64 = server_icon_b64;
         }
         ServerMsg::Error { message } => {
             st.status_error = Some(message);
@@ -730,12 +740,21 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthFederated(
     invite: JString,
     email: JString,
     username: JString,
+    avatar_b64: JString,
+    cosmetic_id: JString,
 ) -> jboolean {
     let inv_s = jstr(&mut env, &invite);
     let em = jstr(&mut env, &email);
     let un = jstr(&mut env, &username);
+    let av = jstr(&mut env, &avatar_b64);
+    let cos = AvatarCosmetic::from_id_str(&jstr(&mut env, &cosmetic_id));
     let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
     let keys = IdentityKeyPair::generate();
+    let safe_av = if av.trim().is_empty() || av.len() > MAX_AVATAR_B64_LEN {
+        None
+    } else {
+        Some(av.trim().to_string())
+    };
     wrap_auth_call(send_or_start_auth(
         inv_s,
         ClientMsg::AuthFederated {
@@ -743,10 +762,69 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthFederated(
             email: em,
             username: un,
             accent_color: [163, 230, 0],
+            avatar_b64: safe_av,
+            avatar_cosmetic: cos,
             pubkey: keys.public_bytes(),
             hw_caps: mobile_hw_caps(),
         },
     ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeUpdateProfile(
+    mut env: JNIEnv,
+    _class: JClass,
+    r: jni::sys::jint,
+    g: jni::sys::jint,
+    b: jni::sys::jint,
+    avatar_b64: JString,
+    update_avatar: jboolean,
+    cosmetic_id: JString,
+) {
+    let av = jstr(&mut env, &avatar_b64);
+    let cos = AvatarCosmetic::from_id_str(&jstr(&mut env, &cosmetic_id));
+    let av_opt = if update_avatar == JNI_TRUE {
+        if av.len() > MAX_AVATAR_B64_LEN {
+            return;
+        }
+        Some(av.trim().to_string())
+    } else {
+        None
+    };
+    if let Some(s) = session_slot().lock().as_ref() {
+        let _ = s.cmd_tx.send(CtrlCmd::Send(ClientMsg::UpdateProfile {
+            accent_color: [
+                r.clamp(0, 255) as u8,
+                g.clamp(0, 255) as u8,
+                b.clamp(0, 255) as u8,
+            ],
+            avatar_b64: av_opt,
+            avatar_cosmetic: Some(cos),
+        }));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeUpdateServerIcon(
+    mut env: JNIEnv,
+    _class: JClass,
+    icon_b64: JString,
+) {
+    let raw = jstr(&mut env, &icon_b64);
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_AVATAR_B64_LEN {
+        return;
+    }
+    let icon_opt = if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    };
+    if let Some(s) = session_slot().lock().as_ref() {
+        let _ = s
+            .cmd_tx
+            .send(CtrlCmd::Send(ClientMsg::UpdateServerIcon { icon_b64: icon_opt }));
+    }
 }
 
 #[no_mangle]

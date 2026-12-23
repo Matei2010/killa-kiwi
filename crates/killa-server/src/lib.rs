@@ -43,6 +43,7 @@ pub struct RunningServer {
     pub local_addr: SocketAddr,
     pub invite: InviteLink,
     pub shutdown_tx: oneshot::Sender<()>,
+    pub state: Arc<ServerState>,
 }
 
 /// Start the Killa Kiwi QUIC SFU + Chat server and return a handle with the invite link.
@@ -136,6 +137,7 @@ pub async fn start_server(opts: ServerConfigOpts) -> Result<RunningServer> {
         local_addr,
         invite,
         shutdown_tx,
+        state,
     })
 }
 

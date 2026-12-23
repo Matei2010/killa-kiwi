@@ -4,8 +4,8 @@ use killa_protocol::{ActivityInfo, ChannelKind, ClientMsg, PresenceStatus};
 use crate::activity::{format_elapsed_since, send_spotify_media_cmd, SpotifyMediaCmd};
 use crate::app::{AppTab, KillaApp};
 use crate::theme::{
-    draw_avatar_with_presence, draw_kiwi_emblem, draw_presence_dot, draw_quota_bar, icon_button,
-    pill_badge, presence_color, UiIcon,
+    draw_avatar_styled, draw_kiwi_emblem, draw_presence_dot, draw_quota_bar,
+    draw_server_icon_into, icon_button, pill_badge, presence_color, UiIcon,
 };
 use crate::updater::UpdateState;
 
@@ -64,6 +64,8 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
         let mut switch_target: Option<String> = None;
         let mut remove_target: Option<String> = None;
         let mut copy_invite_target: Option<String> = None;
+        let mut change_icon_clicked = false;
+        let mut clear_icon_clicked = false;
 
         for srv in &servers_snapshot {
             let is_active = srv.id == active_srv_id;
@@ -78,12 +80,26 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
                 pal.card
             };
             let radius = if is_active { 10 } else { 18 };
-            sp.rect_filled(srect, CornerRadius::same(radius), fill);
+            let text_col = if is_active {
+                if pal.is_light { Color32::WHITE } else { pal.bg }
+            } else {
+                pal.text
+            };
+            draw_server_icon_into(
+                sp,
+                ui.ctx(),
+                srect,
+                srv.icon_b64.as_deref(),
+                &srv.initials(),
+                fill,
+                text_col,
+                radius,
+            );
             sp.rect_stroke(
                 srect,
                 CornerRadius::same(radius),
                 Stroke::new(
-                    1.0,
+                    if is_active { 1.6 } else { 1.0 },
                     if is_active { pal.accent } else { pal.border },
                 ),
                 egui::StrokeKind::Inside,
@@ -95,18 +111,6 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
                 );
                 sp.rect_filled(bar, CornerRadius::same(255), pal.accent);
             }
-            let text_col = if is_active {
-                if pal.is_light { Color32::WHITE } else { pal.bg }
-            } else {
-                pal.text
-            };
-            sp.text(
-                srect.center(),
-                egui::Align2::CENTER_CENTER,
-                srv.initials(),
-                egui::FontId::proportional(12.0),
-                text_col,
-            );
             if is_running_local {
                 let dot = Pos2::new(srect.right() - 4.0, srect.bottom() - 4.0);
                 sp.circle_filled(dot, 4.5, pal.rail);
@@ -125,6 +129,18 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
                 if ui.button("Copy Invite Link").clicked() {
                     copy_invite_target = Some(srv.invite_url.clone());
                     ui.close();
+                }
+                if is_active {
+                    if ui.button("📷 Change Server Picture").clicked() {
+                        change_icon_clicked = true;
+                        ui.close();
+                    }
+                    if app.server_icon_b64.is_some()
+                        && ui.button("✕ Remove Server Picture").clicked()
+                    {
+                        clear_icon_clicked = true;
+                        ui.close();
+                    }
                 }
                 if srv.id != "hq-main" && ui.button("Remove Server").clicked() {
                     remove_target = Some(srv.id.clone());
@@ -180,6 +196,12 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
         }
         if let Some(id) = remove_target {
             app.remove_saved_server(&id);
+        }
+        if change_icon_clicked {
+            app.pick_and_upload_server_icon();
+        }
+        if clear_icon_clicked {
+            app.clear_server_icon();
         }
 
         ui.add_space(6.0);
@@ -349,12 +371,46 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // 1. Server header
+            // 1. Server header (clickable server profile picture + name + E2EE badge)
+            let mut pick_srv_icon = false;
             ui.horizontal(|ui| {
+                let (s_rect, s_resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
+                let initials: String = app
+                    .server_name
+                    .split_whitespace()
+                    .take(2)
+                    .filter_map(|w| w.chars().next())
+                    .collect::<String>()
+                    .to_uppercase();
+                draw_server_icon_into(
+                    ui.painter(),
+                    ui.ctx(),
+                    s_rect,
+                    app.server_icon_b64.as_deref(),
+                    if initials.is_empty() { "KK" } else { &initials },
+                    pal.card,
+                    pal.accent,
+                    7,
+                );
+                ui.painter().rect_stroke(
+                    s_rect,
+                    CornerRadius::same(7),
+                    Stroke::new(
+                        1.0,
+                        if s_resp.hovered() { pal.accent } else { pal.border },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                if s_resp
+                    .on_hover_text("Click to change Server Profile Picture")
+                    .clicked()
+                {
+                    pick_srv_icon = true;
+                }
                 ui.label(
                     RichText::new(&app.server_name)
                         .strong()
-                        .size(14.5)
+                        .size(14.0)
                         .color(pal.text),
                 );
                 if app.e2ee_enabled {
@@ -363,6 +419,9 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                     });
                 }
             });
+            if pick_srv_icon {
+                app.pick_and_upload_server_icon();
+            }
             ui.add_space(2.0);
             let online_count = app
                 .users
@@ -665,11 +724,13 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                         ],
                                         Stroke::new(1.0, pal.border),
                                     );
-                                    draw_avatar_with_presence(
+                                    draw_avatar_styled(
                                         ui,
                                         &u.name,
                                         u.accent_color,
-                                        10.5,
+                                        u.avatar_b64.as_deref(),
+                                        u.avatar_cosmetic,
+                                        11.0,
                                         u.speaking,
                                         Some(u.presence),
                                         pal.panel,
@@ -760,11 +821,13 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         ui.add_space(3.0);
                         for u in &active_members {
                             ui.horizontal(|ui| {
-                                draw_avatar_with_presence(
+                                draw_avatar_styled(
                                     ui,
                                     &u.name,
                                     u.accent_color,
-                                    10.5,
+                                    u.avatar_b64.as_deref(),
+                                    u.avatar_cosmetic,
+                                    11.0,
                                     u.speaking,
                                     Some(u.presence),
                                     pal.panel,
@@ -815,10 +878,12 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         ui.add_space(3.0);
                         for u in &invisible_members {
                             ui.horizontal(|ui| {
-                                draw_avatar_with_presence(
+                                draw_avatar_styled(
                                     ui,
                                     &u.name,
                                     u.accent_color,
+                                    u.avatar_b64.as_deref(),
+                                    u.avatar_cosmetic,
                                     10.0,
                                     false,
                                     Some(PresenceStatus::Offline),
@@ -830,10 +895,12 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         }
                         for om in &app.offline_members {
                             ui.horizontal(|ui| {
-                                draw_avatar_with_presence(
+                                draw_avatar_styled(
                                     ui,
                                     &om.name,
                                     om.accent_color,
+                                    om.avatar_b64.as_deref(),
+                                    om.avatar_cosmetic,
                                     10.0,
                                     false,
                                     Some(PresenceStatus::Offline),
@@ -941,16 +1008,25 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        draw_avatar_with_presence(
+                        let my_av_resp = draw_avatar_styled(
                             ui,
                             &app.username,
                             app.my_accent,
-                            13.0,
+                            app.my_avatar_b64.as_deref(),
+                            app.my_avatar_cosmetic,
+                            13.5,
                             app.am_speaking,
                             Some(app.effective_presence),
                             pal.card,
                             &pal,
                         );
+                        if my_av_resp
+                            .on_hover_text("Customize Profile Picture & Icon Cosmetics")
+                            .clicked()
+                        {
+                            app.active_tab = AppTab::Settings;
+                            app.settings_tab = crate::ui::settings::SettingsTab::SecurityAndTheme;
+                        }
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.label(

@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use killa_protocol::{
-    AttachmentMeta, ChannelId, ChannelInfo, ChannelKind, ChatMessage, MessageId, ReactionSummary,
-    SoundboardClipInfo, UserId,
+    AttachmentMeta, AvatarCosmetic, ChannelId, ChannelInfo, ChannelKind, ChatMessage, MessageId,
+    ReactionSummary, SoundboardClipInfo, UserId,
 };
 use parking_lot::Mutex;
 use rusqlite::{params, Connection};
@@ -147,8 +147,23 @@ impl Database {
                 last_used_unix_ms INTEGER NOT NULL,
                 FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS server_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )?;
+
+        // Idempotent schema migrations for existing SQLite databases (v0.10.0 avatars & cosmetics).
+        let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN avatar_b64 TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE accounts ADD COLUMN avatar_cosmetic TEXT NOT NULL DEFAULT 'none'",
+            [],
+        );
 
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM channels", [], |r| r.get(0))?;
         if count == 0 {
@@ -671,7 +686,7 @@ impl Database {
 
     fn query_account_by_id_locked(conn: &Connection, id: i64) -> Option<AccountRow> {
         conn.query_row(
-            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms
+            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms, avatar_b64, avatar_cosmetic
              FROM accounts WHERE id = ?1",
             params![id],
             Self::map_account_row,
@@ -680,6 +695,8 @@ impl Database {
     }
 
     fn map_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRow> {
+        let av_raw: String = r.get(9)?;
+        let cos_raw: String = r.get(10)?;
         Ok(AccountRow {
             id: r.get(0)?,
             email: r.get(1)?,
@@ -692,13 +709,15 @@ impl Database {
                 r.get::<_, i64>(7)?.clamp(0, 255) as u8,
             ],
             last_seen_unix_ms: r.get(8)?,
+            avatar_b64: if av_raw.trim().is_empty() { None } else { Some(av_raw) },
+            avatar_cosmetic: AvatarCosmetic::from_id_str(&cos_raw),
         })
     }
 
     pub fn find_account_by_email(&self, email: &str) -> Option<AccountRow> {
         let conn = self.conn.lock();
         conn.query_row(
-            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms
+            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms, avatar_b64, avatar_cosmetic
              FROM accounts WHERE lower(email) = lower(?1)",
             params![email],
             Self::map_account_row,
@@ -725,12 +744,56 @@ impl Database {
         Ok(())
     }
 
-    pub fn update_account_accent(&self, account_id: i64, accent: [u8; 3]) {
+    pub fn update_account_profile(
+        &self,
+        account_id: i64,
+        accent: [u8; 3],
+        avatar_b64: Option<&str>,
+        cosmetic: Option<AvatarCosmetic>,
+    ) {
         let conn = self.conn.lock();
         let _ = conn.execute(
             "UPDATE accounts SET accent_r = ?1, accent_g = ?2, accent_b = ?3 WHERE id = ?4",
             params![accent[0] as i64, accent[1] as i64, accent[2] as i64, account_id],
         );
+        if let Some(av) = avatar_b64 {
+            let _ = conn.execute(
+                "UPDATE accounts SET avatar_b64 = ?1 WHERE id = ?2",
+                params![av, account_id],
+            );
+        }
+        if let Some(cos) = cosmetic {
+            let _ = conn.execute(
+                "UPDATE accounts SET avatar_cosmetic = ?1 WHERE id = ?2",
+                params![cos.id_str(), account_id],
+            );
+        }
+    }
+
+    pub fn get_server_icon(&self) -> Option<String> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT value FROM server_meta WHERE key = 'server_icon_b64'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn set_server_icon(&self, icon_b64: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock();
+        let val = icon_b64.unwrap_or("").trim();
+        if val.is_empty() {
+            conn.execute("DELETE FROM server_meta WHERE key = 'server_icon_b64'", [])?;
+        } else {
+            conn.execute(
+                "INSERT INTO server_meta (key, value) VALUES ('server_icon_b64', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![val],
+            )?;
+        }
+        Ok(())
     }
 
     pub fn touch_account_last_seen(&self, account_id: i64) {
@@ -745,7 +808,7 @@ impl Database {
     pub fn list_verified_accounts(&self) -> Result<Vec<AccountRow>> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms
+            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms, avatar_b64, avatar_cosmetic
              FROM accounts WHERE verified = 1 ORDER BY last_seen_unix_ms DESC",
         )?;
         let rows = stmt
@@ -862,6 +925,8 @@ impl Database {
         email: &str,
         username: &str,
         accent: [u8; 3],
+        avatar_b64: Option<&str>,
+        cosmetic: AvatarCosmetic,
     ) -> std::result::Result<AccountRow, String> {
         let conn = self.conn.lock();
         let now = Utc::now().timestamp_millis();
@@ -874,6 +939,18 @@ impl Database {
                 "UPDATE accounts SET verified = 1, accent_r = ?1, accent_g = ?2, accent_b = ?3, last_seen_unix_ms = ?4 WHERE id = ?5",
                 params![accent[0] as i64, accent[1] as i64, accent[2] as i64, now, existing_id],
             );
+            if let Some(av) = avatar_b64 {
+                let _ = conn.execute(
+                    "UPDATE accounts SET avatar_b64 = ?1 WHERE id = ?2",
+                    params![av, existing_id],
+                );
+            }
+            if cosmetic != AvatarCosmetic::None {
+                let _ = conn.execute(
+                    "UPDATE accounts SET avatar_cosmetic = ?1 WHERE id = ?2",
+                    params![cosmetic.id_str(), existing_id],
+                );
+            }
             return Self::query_account_by_id_locked(&conn, existing_id)
                 .ok_or_else(|| "Account lookup failed".into());
         }
@@ -893,8 +970,8 @@ impl Database {
         }
 
         conn.execute(
-            "INSERT INTO accounts (email, username, password_hash, verified, accent_r, accent_g, accent_b, created_unix_ms, last_seen_unix_ms)
-             VALUES (?1, ?2, 'federated', 1, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO accounts (email, username, password_hash, verified, accent_r, accent_g, accent_b, created_unix_ms, last_seen_unix_ms, avatar_b64, avatar_cosmetic)
+             VALUES (?1, ?2, 'federated', 1, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 email,
                 &final_name,
@@ -902,7 +979,9 @@ impl Database {
                 accent[1] as i64,
                 accent[2] as i64,
                 now,
-                now
+                now,
+                avatar_b64.unwrap_or(""),
+                cosmetic.id_str(),
             ],
         )
         .map_err(|e| format!("Failed creating federated member: {e}"))?;
@@ -920,6 +999,8 @@ pub struct AccountRow {
     pub verified: bool,
     pub accent_color: [u8; 3],
     pub last_seen_unix_ms: i64,
+    pub avatar_b64: Option<String>,
+    pub avatar_cosmetic: AvatarCosmetic,
 }
 
 #[derive(Debug, Clone)]
@@ -978,6 +1059,42 @@ mod tests {
         assert_eq!(loaded.control_bytes, 200);
         let empty = db2.load_month_egress("2027-01").unwrap();
         assert_eq!(empty.egress_bytes, 0);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn avatars_cosmetics_and_server_icon_persist() {
+        let tmp = std::env::temp_dir().join(format!("killa_avatar_test_{}", uuid::Uuid::new_v4()));
+        {
+            let db = Database::open(&tmp).unwrap();
+            let acc = db
+                .upsert_federated_account(
+                    "kiwi@example.com",
+                    "KiwiKing",
+                    [163, 230, 0],
+                    Some("ZmFrZV9pbWFnZQ=="),
+                    AvatarCosmetic::GoldCrown,
+                )
+                .unwrap();
+            assert_eq!(acc.avatar_b64.as_deref(), Some("ZmFrZV9pbWFnZQ=="));
+            assert_eq!(acc.avatar_cosmetic, AvatarCosmetic::GoldCrown);
+
+            db.update_account_profile(
+                acc.id,
+                [239, 35, 60],
+                Some("dXBkYXRlZF9wZnA="),
+                Some(AvatarCosmetic::CyberNeon),
+            );
+            db.set_server_icon(Some("c2VydmVyX2ljb24=")).unwrap();
+        }
+        let db2 = Database::open(&tmp).unwrap();
+        let reloaded = db2.find_account_by_email("kiwi@example.com").unwrap();
+        assert_eq!(reloaded.accent_color, [239, 35, 60]);
+        assert_eq!(reloaded.avatar_b64.as_deref(), Some("dXBkYXRlZF9wZnA="));
+        assert_eq!(reloaded.avatar_cosmetic, AvatarCosmetic::CyberNeon);
+        assert_eq!(db2.get_server_icon().as_deref(), Some("c2VydmVyX2ljb24="));
+        db2.set_server_icon(None).unwrap();
+        assert!(db2.get_server_icon().is_none());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

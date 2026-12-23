@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use killa_protocol::{
-    ActivityInfo, AudioSenderConfig, BlobStreamReq, BlobStreamResp, ClientMsg, NetworkConfig,
-    OfflineMember, PresenceStatus, ServerMsg, SoundboardClipInfo, UserInfo, MAX_CONTROL_MSG_BYTES,
+    ActivityInfo, AudioSenderConfig, AvatarCosmetic, BlobStreamReq, BlobStreamResp, ClientMsg,
+    NetworkConfig, OfflineMember, PresenceStatus, ServerMsg, SoundboardClipInfo, UserInfo,
+    MAX_AVATAR_B64_LEN, MAX_CONTROL_MSG_BYTES,
 };
 use parking_lot::RwLock;
 use quinn::{Connection, RecvStream, SendStream};
@@ -44,6 +45,8 @@ struct AuthedJoin {
     pubkey: [u8; 32],
     hw_caps: killa_protocol::HardwareCapabilities,
     accent_color: [u8; 3],
+    avatar_b64: Option<String>,
+    avatar_cosmetic: AvatarCosmetic,
     auth_success: Option<(String, String, String)>, // (session_token, email, username)
 }
 
@@ -141,6 +144,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                     pubkey,
                     hw_caps,
                     accent_color,
+                    avatar_b64: None,
+                    avatar_cosmetic: AvatarCosmetic::None,
                     auth_success: None,
                 };
             }
@@ -275,6 +280,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                     pubkey,
                     hw_caps,
                     accent_color: acc.accent_color,
+                    avatar_b64: acc.avatar_b64,
+                    avatar_cosmetic: acc.avatar_cosmetic,
                     auth_success: Some((session_token, acc.email, acc.username)),
                 };
             }
@@ -324,6 +331,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                     pubkey,
                     hw_caps,
                     accent_color: acc.accent_color,
+                    avatar_b64: acc.avatar_b64,
+                    avatar_cosmetic: acc.avatar_cosmetic,
                     auth_success: Some((session_token, acc.email, acc.username)),
                 };
             }
@@ -348,6 +357,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                     pubkey,
                     hw_caps,
                     accent_color: acc.accent_color,
+                    avatar_b64: acc.avatar_b64,
+                    avatar_cosmetic: acc.avatar_cosmetic,
                     auth_success: Some((session_token, acc.email, acc.username)),
                 };
             }
@@ -429,6 +440,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                 email,
                 username,
                 accent_color,
+                avatar_b64,
+                avatar_cosmetic,
                 pubkey,
                 hw_caps,
             } => {
@@ -455,7 +468,17 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                 let norm_email = auth::normalize_email(&email)
                     .unwrap_or_else(|_| format!("{}@federated.killa", username.trim().to_ascii_lowercase()));
                 let norm_user = auth::normalize_username(&username).unwrap_or_else(|_| "KillaUser".into());
-                match state.db.upsert_federated_account(&norm_email, &norm_user, accent_color) {
+                let safe_av = avatar_b64
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= MAX_AVATAR_B64_LEN);
+                match state.db.upsert_federated_account(
+                    &norm_email,
+                    &norm_user,
+                    accent_color,
+                    safe_av,
+                    avatar_cosmetic,
+                ) {
                     Ok(acc) => {
                         let session_token = auth::generate_session_token();
                         let _ = state.db.create_session(acc.id, &session_token);
@@ -465,6 +488,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                             pubkey,
                             hw_caps,
                             accent_color: acc.accent_color,
+                            avatar_b64: acc.avatar_b64,
+                            avatar_cosmetic: acc.avatar_cosmetic,
                             auth_success: Some((session_token, acc.email, acc.username)),
                         };
                     }
@@ -507,6 +532,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         streaming: None,
         hw_caps: joined.hw_caps,
         accent_color: joined.accent_color,
+        avatar_b64: joined.avatar_b64,
+        avatar_cosmetic: joined.avatar_cosmetic,
         network: NetworkConfig::default(),
         presence: PresenceStatus::Online,
         custom_status: String::new(),
@@ -561,6 +588,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         max_upload_mb: state.max_upload_mb,
         update_repo: state.update_repo.clone(),
         offline_members: offline_snapshot.clone(),
+        server_icon_b64: state.server_icon_b64.read().clone(),
     };
     if let Err(e) = write_json_frame(&mut send, &welcome).await {
         warn!("failed sending Welcome to #{user_id}: {e}");
@@ -627,7 +655,10 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     writer_task.abort();
     datagram_task.abort();
     blob_task.abort();
-    let last_accent = peer.info.read().accent_color;
+    let (last_accent, last_avatar, last_cosmetic) = {
+        let info = peer.info.read();
+        (info.accent_color, info.avatar_b64.clone(), info.avatar_cosmetic)
+    };
     state.peers.remove(&user_id);
     if let Some(acc_id) = account_id {
         state.db.touch_account_last_seen(acc_id);
@@ -643,6 +674,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                     name: display_name.clone(),
                     accent_color: last_accent,
                     last_seen_unix_ms: Utc::now().timestamp_millis(),
+                    avatar_b64: last_avatar,
+                    avatar_cosmetic: last_cosmetic,
                 },
             );
         }
@@ -894,16 +927,73 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             };
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
         }
-        ClientMsg::UpdateProfile { accent_color } => {
+        ClientMsg::UpdateProfile {
+            accent_color,
+            avatar_b64,
+            avatar_cosmetic,
+        } => {
+            if let Some(av) = &avatar_b64 {
+                if av.len() > MAX_AVATAR_B64_LEN {
+                    peer.send_ctrl(ServerMsg::Error {
+                        message: "Profile picture exceeds maximum allowed size (96 KB).".into(),
+                    });
+                    return;
+                }
+            }
             if let Some(acc_id) = peer.account_id {
-                state.db.update_account_accent(acc_id, accent_color);
+                state.db.update_account_profile(
+                    acc_id,
+                    accent_color,
+                    avatar_b64.as_deref(),
+                    avatar_cosmetic,
+                );
             }
             let updated = {
                 let mut info = peer.info.write();
                 info.accent_color = accent_color;
+                if let Some(av) = avatar_b64 {
+                    let trimmed = av.trim();
+                    info.avatar_b64 = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
+                }
+                if let Some(cos) = avatar_cosmetic {
+                    info.avatar_cosmetic = cos;
+                }
                 info.clone()
             };
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+        }
+        ClientMsg::UpdateServerIcon { icon_b64 } => {
+            let cleaned = icon_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref data) = cleaned {
+                if data.len() > MAX_AVATAR_B64_LEN {
+                    peer.send_ctrl(ServerMsg::Error {
+                        message: "Server picture exceeds maximum allowed size (96 KB).".into(),
+                    });
+                    return;
+                }
+            }
+            if let Err(e) = state.db.set_server_icon(cleaned.as_deref()) {
+                peer.send_ctrl(ServerMsg::Error {
+                    message: format!("Failed saving server icon: {e}"),
+                });
+                return;
+            }
+            *state.server_icon_b64.write() = cleaned.clone();
+            state.broadcast_ctrl(
+                ServerMsg::ServerUpdated {
+                    server_name: state.server_name.clone(),
+                    server_icon_b64: cleaned,
+                },
+                None,
+            );
         }
         ClientMsg::AuthLogout { session_token } => {
             state.db.delete_session(&session_token);

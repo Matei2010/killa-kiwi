@@ -1,9 +1,12 @@
+use base64::Engine;
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Sense, Shadow, Stroke,
-    StrokeKind, Vec2, Visuals,
+    Align2, Color32, ColorImage, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Sense, Shadow,
+    Stroke, StrokeKind, TextureHandle, TextureId, TextureOptions, Vec2, Visuals,
 };
-use killa_protocol::{PresenceStatus, ThemePreset};
+use killa_protocol::{AvatarCosmetic, PresenceStatus, ThemePreset, MAX_AVATAR_B64_LEN};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum UiDensity {
@@ -671,6 +674,323 @@ pub fn draw_bolt_emblem(p: &Painter, center: Pos2, r: f32, color: Color32) {
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+/// Resize, center-crop to 128×128, and JPEG-encode an image file into base64 suitable for avatars / server icons.
+pub fn encode_image_file_to_avatar_b64(path: &std::path::Path) -> anyhow::Result<String> {
+    let img = image::open(path)?;
+    let (w, h) = (img.width(), img.height());
+    let side = w.min(h).max(1);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    let cropped = img.crop_imm(x, y, side, side);
+    let resized = cropped.resize_exact(128, 128, image::imageops::FilterType::Lanczos3);
+    let rgb = resized.to_rgb8();
+
+    for quality in [84u8, 72, 58] {
+        let mut buf = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+        enc.encode(rgb.as_raw(), 128, 128, image::ExtendedColorType::Rgb8)?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+        if b64.len() <= MAX_AVATAR_B64_LEN {
+            return Ok(b64);
+        }
+    }
+    anyhow::bail!("Image too large even after compression")
+}
+
+fn hash_avatar_key(b64: &str, rounded_square: bool) -> u64 {
+    let mut h: u64 = if rounded_square {
+        0xcbf2_9ce4_8422_2325
+    } else {
+        0x8422_2325_cbf2_9ce4
+    };
+    for &b in b64.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Decode and GPU-cache a base64 avatar/icon image with smooth anti-aliased circular or rounded-square alpha masking.
+pub fn resolve_cached_image_tex(
+    ctx: &egui::Context,
+    b64: &str,
+    rounded_square: bool,
+) -> Option<TextureId> {
+    let trimmed = b64.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let key = hash_avatar_key(trimmed, rounded_square);
+    let cache_id = egui::Id::unique("killa_avatar_tex_cache");
+    let cache: Arc<parking_lot::Mutex<HashMap<u64, Option<TextureHandle>>>> =
+        ctx.data_mut(|d| {
+            d.get_temp_mut_or_insert_with(cache_id, || {
+                Arc::new(parking_lot::Mutex::new(HashMap::new()))
+            })
+            .clone()
+        });
+
+    if let Some(entry) = cache.lock().get(&key) {
+        return entry.as_ref().map(|t| t.id());
+    }
+
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+        .ok();
+    let tex_opt = raw.and_then(|bytes| {
+        let dyn_img = image::load_from_memory(&bytes).ok()?;
+        let (w, h) = (dyn_img.width(), dyn_img.height());
+        let side = w.min(h).max(1);
+        let cropped = dyn_img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+        let mut rgba = cropped
+            .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+
+        // Smooth anti-aliased alpha mask (circle for user avatars, squircle for server icons).
+        let half = 64.0f32;
+        for py in 0..128u32 {
+            for px in 0..128u32 {
+                let dx = (px as f32 + 0.5) - half;
+                let dy = (py as f32 + 0.5) - half;
+                let dist = if rounded_square {
+                    let r = 28.0f32;
+                    let qx = dx.abs() - (half - 1.0 - r);
+                    let qy = dy.abs() - (half - 1.0 - r);
+                    (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - r
+                } else {
+                    dx.hypot(dy) - (half - 1.0)
+                };
+                let mask = (0.75 - dist * 0.65).clamp(0.0, 1.0);
+                let pixel = rgba.get_pixel_mut(px, py);
+                pixel[3] = ((pixel[3] as f32) * mask).round() as u8;
+            }
+        }
+        let color_img = ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
+        Some(ctx.load_texture(
+            format!("killa_av_{key:x}"),
+            color_img,
+            TextureOptions::LINEAR,
+        ))
+    });
+
+    let id = tex_opt.as_ref().map(|t| t.id());
+    let mut guard = cache.lock();
+    if guard.len() > 256 {
+        guard.clear();
+    }
+    guard.insert(key, tex_opt);
+    id
+}
+
+/// Paint a selectable cosmetic frame / decoration around a user avatar icon.
+pub fn draw_avatar_cosmetic(
+    p: &Painter,
+    center: Pos2,
+    radius: f32,
+    cosmetic: AvatarCosmetic,
+    time_s: f64,
+) {
+    if cosmetic == AvatarCosmetic::None {
+        return;
+    }
+    let t = time_s as f32;
+    let stroke_w = (radius * 0.14).clamp(1.5, 3.6);
+    let ring_r = radius + stroke_w * 0.55;
+
+    match cosmetic {
+        AvatarCosmetic::None => {}
+        AvatarCosmetic::KiwiHalo => {
+            let kiwi = Color32::from_rgb(163, 230, 0);
+            p.circle_stroke(center, ring_r + 1.8, Stroke::new(stroke_w * 0.9, kiwi.gamma_multiply(0.28)));
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, kiwi));
+            for i in 0..4 {
+                let ang = t * 0.9 + (i as f32) * std::f32::consts::FRAC_PI_2;
+                let dot = center + Vec2::new(ang.cos(), ang.sin()) * (ring_r + 1.2);
+                p.circle_filled(dot, (radius * 0.11).clamp(1.6, 3.2), Color32::from_rgb(236, 255, 160));
+            }
+        }
+        AvatarCosmetic::CrimsonFlame => {
+            let crim = Color32::from_rgb(239, 35, 60);
+            let orange = Color32::from_rgb(255, 122, 24);
+            p.circle_stroke(center, ring_r + 2.0, Stroke::new(stroke_w * 1.1, crim.gamma_multiply(0.32)));
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, crim));
+            for i in 0..5 {
+                let phase = (t * 1.4 + i as f32 * 1.25).sin();
+                let ang = -std::f32::consts::FRAC_PI_2 + (i as f32 - 2.0) * 0.42 + phase * 0.08;
+                let ember = center + Vec2::new(ang.cos(), ang.sin()) * (ring_r + 1.5 + phase.abs() * 2.0);
+                p.circle_filled(ember, (radius * 0.11).clamp(1.5, 3.4), if i % 2 == 0 { orange } else { crim });
+            }
+        }
+        AvatarCosmetic::GoldCrown => {
+            let gold = Color32::from_rgb(250, 204, 21);
+            let gold_hi = Color32::from_rgb(254, 240, 138);
+            p.circle_stroke(center, ring_r + 1.4, Stroke::new(stroke_w * 0.85, gold.gamma_multiply(0.32)));
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, gold));
+
+            // 3-peak Royal Crown perched cleanly on top of the avatar!
+            let cw = radius * 0.72;
+            let ch = radius * 0.48;
+            let base_y = center.y - radius * 0.78;
+            let pts = vec![
+                Pos2::new(center.x - cw * 0.62, base_y),
+                Pos2::new(center.x - cw * 0.78, base_y - ch * 0.82),
+                Pos2::new(center.x - cw * 0.28, base_y - ch * 0.36),
+                Pos2::new(center.x, base_y - ch * 1.05),
+                Pos2::new(center.x + cw * 0.28, base_y - ch * 0.36),
+                Pos2::new(center.x + cw * 0.78, base_y - ch * 0.82),
+                Pos2::new(center.x + cw * 0.62, base_y),
+            ];
+            p.add(egui::Shape::closed_line(
+                pts.clone(),
+                Stroke::new((radius * 0.12).clamp(1.4, 3.2), gold),
+            ));
+            // Solid triangular peaks + crimson center gem
+            for tri in [
+                vec![pts[0], pts[1], pts[2]],
+                vec![pts[2], pts[3], pts[4]],
+                vec![pts[4], pts[5], pts[6]],
+                vec![pts[0], pts[2], pts[4], pts[6]],
+            ] {
+                p.add(egui::Shape::convex_polygon(tri, gold, Stroke::NONE));
+            }
+            p.line_segment(
+                [Pos2::new(center.x - cw * 0.56, base_y - 0.5), Pos2::new(center.x + cw * 0.56, base_y - 0.5)],
+                Stroke::new((radius * 0.10).clamp(1.2, 2.4), gold_hi),
+            );
+            p.circle_filled(
+                Pos2::new(center.x, base_y - ch * 0.36),
+                (radius * 0.10).clamp(1.4, 3.0),
+                Color32::from_rgb(239, 35, 60),
+            );
+        }
+        AvatarCosmetic::CyberNeon => {
+            let cyan = Color32::from_rgb(34, 211, 238);
+            let pink = Color32::from_rgb(236, 72, 153);
+            let segs = 12usize;
+            for (offset, col) in [(t * 1.1, cyan), (t * 1.1 + std::f32::consts::PI, pink)] {
+                let mut arc = Vec::with_capacity(segs + 1);
+                for s in 0..=segs {
+                    let ang = offset + (s as f32 / segs as f32) * (std::f32::consts::PI * 0.82);
+                    arc.push(center + Vec2::new(ang.cos(), ang.sin()) * ring_r);
+                }
+                p.add(egui::Shape::line(arc.clone(), Stroke::new(stroke_w * 1.5, col.gamma_multiply(0.28))));
+                p.add(egui::Shape::line(arc, Stroke::new(stroke_w, col)));
+            }
+        }
+        AvatarCosmetic::LightningArc => {
+            let volt = Color32::from_rgb(255, 210, 20);
+            let cyan = Color32::from_rgb(56, 189, 248);
+            p.circle_stroke(center, ring_r + 1.5, Stroke::new(stroke_w * 0.9, cyan.gamma_multiply(0.32)));
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, volt));
+            for side in [-1.0f32, 1.0] {
+                let bx = center.x + side * (ring_r + 1.5);
+                let by = center.y;
+                let s = (radius * 0.32).clamp(3.6, 11.0);
+                let pts = vec![
+                    Pos2::new(bx + side * s * 0.1, by - s),
+                    Pos2::new(bx - side * s * 0.35, by - s * 0.05),
+                    Pos2::new(bx + side * s * 0.25, by + s * 0.05),
+                    Pos2::new(bx - side * s * 0.15, by + s),
+                ];
+                p.add(egui::Shape::line(pts, Stroke::new((radius * 0.10).clamp(1.3, 2.8), volt)));
+            }
+        }
+        AvatarCosmetic::FrostCrystal => {
+            let ice = Color32::from_rgb(125, 211, 252);
+            let bright = Color32::from_rgb(224, 242, 254);
+            p.circle_stroke(center, ring_r + 1.6, Stroke::new(stroke_w * 0.9, ice.gamma_multiply(0.30)));
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, ice));
+            let sp = (radius * 0.20).clamp(2.2, 6.5);
+            for i in 0..4 {
+                let ang = std::f32::consts::FRAC_PI_4 + (i as f32) * std::f32::consts::FRAC_PI_2;
+                let c = center + Vec2::new(ang.cos(), ang.sin()) * (ring_r + 1.0);
+                p.line_segment([c - Vec2::new(sp, 0.0), c + Vec2::new(sp, 0.0)], Stroke::new(1.3, bright));
+                p.line_segment([c - Vec2::new(0.0, sp), c + Vec2::new(0.0, sp)], Stroke::new(1.3, bright));
+            }
+        }
+        AvatarCosmetic::CatEars => {
+            let outer = Color32::from_rgb(32, 38, 48);
+            let rim = Color32::from_rgb(244, 114, 182);
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, rim));
+            for side in [-1.0f32, 1.0] {
+                let base_a = Pos2::new(center.x + side * radius * 0.26, center.y - radius * 0.86);
+                let base_b = Pos2::new(center.x + side * radius * 0.84, center.y - radius * 0.44);
+                let tip = Pos2::new(center.x + side * radius * 0.88, center.y - radius * 1.24);
+                p.add(egui::Shape::convex_polygon(
+                    vec![base_a, tip, base_b],
+                    outer,
+                    Stroke::new((radius * 0.09).clamp(1.2, 2.4), rim),
+                ));
+                let inner_a = base_a.lerp(tip, 0.26).lerp(base_b, 0.16);
+                let inner_b = base_b.lerp(tip, 0.26).lerp(base_a, 0.16);
+                let inner_t = tip.lerp(base_a.lerp(base_b, 0.5), 0.30);
+                p.add(egui::Shape::convex_polygon(
+                    vec![inner_a, inner_t, inner_b],
+                    rim.gamma_multiply(0.85),
+                    Stroke::NONE,
+                ));
+            }
+        }
+        AvatarCosmetic::DevilHorns => {
+            let crim = Color32::from_rgb(239, 35, 60);
+            let dark_red = Color32::from_rgb(138, 16, 36);
+            p.circle_stroke(center, ring_r + 1.4, Stroke::new(stroke_w, crim.gamma_multiply(0.30)));
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, crim));
+            for side in [-1.0f32, 1.0] {
+                let b1 = Pos2::new(center.x + side * radius * 0.30, center.y - radius * 0.86);
+                let b2 = Pos2::new(center.x + side * radius * 0.72, center.y - radius * 0.56);
+                let mid = Pos2::new(center.x + side * radius * 0.94, center.y - radius * 1.04);
+                let tip = Pos2::new(center.x + side * radius * 0.66, center.y - radius * 1.32);
+                p.add(egui::Shape::convex_polygon(vec![b1, mid, b2], crim, Stroke::new(1.0, dark_red)));
+                p.add(egui::Shape::convex_polygon(vec![b1.lerp(mid, 0.45), tip, mid], crim, Stroke::NONE));
+            }
+        }
+        AvatarCosmetic::GalaxyOrbit => {
+            let purple = Color32::from_rgb(168, 85, 247);
+            let sky = Color32::from_rgb(56, 189, 248);
+            p.circle_stroke(center, ring_r + 1.8, Stroke::new(stroke_w * 0.9, purple.gamma_multiply(0.34)));
+            p.circle_stroke(center, ring_r, Stroke::new(stroke_w, purple));
+            for i in 0..3 {
+                let ang = t * 0.8 + (i as f32) * (std::f32::consts::TAU / 3.0);
+                let pt = center + Vec2::new(ang.cos(), ang.sin()) * (ring_r + 1.4);
+                p.circle_filled(pt, (radius * 0.13).clamp(1.8, 3.8), if i == 0 { sky } else { Color32::WHITE });
+            }
+        }
+    }
+}
+
+/// Draw a server icon (either uploaded custom profile picture or initials fallback) into `rect`.
+pub fn draw_server_icon_into(
+    p: &Painter,
+    ctx: &egui::Context,
+    rect: Rect,
+    icon_b64: Option<&str>,
+    initials: &str,
+    fill: Color32,
+    text_col: Color32,
+    corner_radius: u8,
+) {
+    if let Some(tex_id) = icon_b64.and_then(|b| resolve_cached_image_tex(ctx, b, true)) {
+        p.image(
+            tex_id,
+            rect.shrink(1.0),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        p.rect_filled(rect, CornerRadius::same(corner_radius), fill);
+        p.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            initials,
+            FontId::proportional((rect.height() * 0.34).clamp(10.0, 18.0)),
+            text_col,
+        );
+    }
+}
+
+#[allow(dead_code)]
 pub fn draw_avatar_circle(
     ui: &mut egui::Ui,
     name: &str,
@@ -679,9 +999,21 @@ pub fn draw_avatar_circle(
     speaking: bool,
     pal: &KillaPalette,
 ) {
-    draw_avatar_with_presence(ui, name, accent, radius, speaking, None, pal.panel, pal);
+    draw_avatar_styled(
+        ui,
+        name,
+        accent,
+        None,
+        AvatarCosmetic::None,
+        radius,
+        speaking,
+        None,
+        pal.panel,
+        pal,
+    );
 }
 
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn draw_avatar_with_presence(
     ui: &mut egui::Ui,
     name: &str,
@@ -692,47 +1024,107 @@ pub fn draw_avatar_with_presence(
     cutout_bg: Color32,
     pal: &KillaPalette,
 ) {
-    let size = Vec2::splat(radius * 2.0 + 6.0);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    draw_avatar_styled(
+        ui,
+        name,
+        accent,
+        None,
+        AvatarCosmetic::None,
+        radius,
+        speaking,
+        presence,
+        cutout_bg,
+        pal,
+    );
+}
+
+/// Full-featured avatar renderer supporting custom uploaded profile pictures, selectable icon cosmetics,
+/// speaking pulse ring, and Discord-style presence dot.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_avatar_styled(
+    ui: &mut egui::Ui,
+    name: &str,
+    accent: [u8; 3],
+    avatar_b64: Option<&str>,
+    cosmetic: AvatarCosmetic,
+    radius: f32,
+    speaking: bool,
+    presence: Option<PresenceStatus>,
+    cutout_bg: Color32,
+    pal: &KillaPalette,
+) -> egui::Response {
+    let extra = if cosmetic != AvatarCosmetic::None {
+        (radius * 0.42).clamp(6.0, 14.0)
+    } else {
+        6.0
+    };
+    let size = Vec2::splat(radius * 2.0 + extra);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter();
     let center = rect.center();
+    let offline = presence == Some(PresenceStatus::Offline);
+
     if speaking {
         p.circle_stroke(
             center,
-            radius + 3.0,
+            radius + 3.4,
             Stroke::new(1.5, pal.accent.gamma_multiply(0.35)),
         );
-        p.circle_stroke(center, radius + 1.8, Stroke::new(2.0, pal.accent));
+        p.circle_stroke(center, radius + 2.0, Stroke::new(2.0, pal.accent));
     }
-    let fill = if presence == Some(PresenceStatus::Offline) {
-        Color32::from_rgb(accent[0] / 2, accent[1] / 2, accent[2] / 2)
+
+    let img_rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
+    if let Some(tex_id) = avatar_b64.and_then(|b| resolve_cached_image_tex(ui.ctx(), b, false)) {
+        let tint = if offline {
+            Color32::from_rgba_unmultiplied(180, 180, 180, 175)
+        } else {
+            Color32::WHITE
+        };
+        p.image(
+            tex_id,
+            img_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            tint,
+        );
+        p.circle_stroke(center, radius, Stroke::new(1.0, Color32::from_white_alpha(30)));
     } else {
-        Color32::from_rgb(accent[0], accent[1], accent[2])
-    };
-    p.circle_filled(center, radius, fill);
-    p.circle_stroke(
-        center,
-        radius,
-        Stroke::new(1.0, Color32::from_white_alpha(28)),
-    );
-    let initial = name
-        .chars()
-        .next()
-        .unwrap_or('K')
-        .to_ascii_uppercase()
-        .to_string();
-    p.text(
-        center,
-        Align2::CENTER_CENTER,
-        initial,
-        FontId::proportional(radius * 0.98),
-        Color32::WHITE,
-    );
+        let fill = if offline {
+            Color32::from_rgb(accent[0] / 2, accent[1] / 2, accent[2] / 2)
+        } else {
+            Color32::from_rgb(accent[0], accent[1], accent[2])
+        };
+        p.circle_filled(center, radius, fill);
+        p.circle_stroke(
+            center,
+            radius,
+            Stroke::new(1.0, Color32::from_white_alpha(28)),
+        );
+        let initial = name
+            .chars()
+            .next()
+            .unwrap_or('K')
+            .to_ascii_uppercase()
+            .to_string();
+        p.text(
+            center,
+            Align2::CENTER_CENTER,
+            initial,
+            FontId::proportional(radius * 0.98),
+            Color32::WHITE,
+        );
+    }
+
+    if cosmetic != AvatarCosmetic::None {
+        let time_s = ui.ctx().input(|i| i.time);
+        draw_avatar_cosmetic(p, center, radius, cosmetic, time_s);
+    }
+
     if let Some(st) = presence {
-        let dot_r = (radius * 0.34).clamp(3.2, 4.8);
+        let dot_r = (radius * 0.34).clamp(3.2, 5.2);
         let dot_c = center + Vec2::new(radius * 0.72, radius * 0.72);
         draw_presence_dot(p, dot_c, dot_r, st, cutout_bg);
     }
+    resp
 }
 
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {

@@ -61,12 +61,97 @@ pub struct ActivityInfo {
     pub spotify_playing: bool,
 }
 
+/// Maximum allowed base64 length for a user profile picture or server icon (~96 KiB base64 ≈ 72 KiB image).
+pub const MAX_AVATAR_B64_LEN: usize = 96 * 1024;
+
+/// Selectable cosmetic frame / decoration rendered around a user's avatar icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum AvatarCosmetic {
+    #[default]
+    None,
+    KiwiHalo,
+    CrimsonFlame,
+    GoldCrown,
+    CyberNeon,
+    LightningArc,
+    FrostCrystal,
+    CatEars,
+    DevilHorns,
+    GalaxyOrbit,
+}
+
+impl AvatarCosmetic {
+    pub fn all() -> &'static [AvatarCosmetic] {
+        &[
+            Self::None,
+            Self::KiwiHalo,
+            Self::CrimsonFlame,
+            Self::GoldCrown,
+            Self::CyberNeon,
+            Self::LightningArc,
+            Self::FrostCrystal,
+            Self::CatEars,
+            Self::DevilHorns,
+            Self::GalaxyOrbit,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::KiwiHalo => "Kiwi Halo",
+            Self::CrimsonFlame => "Crimson Aura",
+            Self::GoldCrown => "Royal Crown",
+            Self::CyberNeon => "Cyber Neon",
+            Self::LightningArc => "High Voltage",
+            Self::FrostCrystal => "Nordic Frost",
+            Self::CatEars => "Cyber Ears",
+            Self::DevilHorns => "Killa Horns",
+            Self::GalaxyOrbit => "Galaxy Orbit",
+        }
+    }
+
+    pub fn id_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::KiwiHalo => "kiwi_halo",
+            Self::CrimsonFlame => "crimson_flame",
+            Self::GoldCrown => "gold_crown",
+            Self::CyberNeon => "cyber_neon",
+            Self::LightningArc => "lightning_arc",
+            Self::FrostCrystal => "frost_crystal",
+            Self::CatEars => "cat_ears",
+            Self::DevilHorns => "devil_horns",
+            Self::GalaxyOrbit => "galaxy_orbit",
+        }
+    }
+
+    pub fn from_id_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "kiwi_halo" | "kiwihalo" => Self::KiwiHalo,
+            "crimson_flame" | "crimsonflame" => Self::CrimsonFlame,
+            "gold_crown" | "goldcrown" => Self::GoldCrown,
+            "cyber_neon" | "cyberneon" => Self::CyberNeon,
+            "lightning_arc" | "lightningarc" => Self::LightningArc,
+            "frost_crystal" | "frostcrystal" => Self::FrostCrystal,
+            "cat_ears" | "catears" => Self::CatEars,
+            "devil_horns" | "devilhorns" => Self::DevilHorns,
+            "galaxy_orbit" | "galaxyorbit" => Self::GalaxyOrbit,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Recently-seen member who is currently disconnected / offline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineMember {
     pub name: String,
     pub accent_color: [u8; 3],
     pub last_seen_unix_ms: i64,
+    #[serde(default)]
+    pub avatar_b64: Option<String>,
+    #[serde(default)]
+    pub avatar_cosmetic: AvatarCosmetic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +167,10 @@ pub struct UserInfo {
     pub streaming: Option<VideoSenderConfig>,
     pub hw_caps: HardwareCapabilities,
     pub accent_color: [u8; 3],
+    #[serde(default)]
+    pub avatar_b64: Option<String>,
+    #[serde(default)]
+    pub avatar_cosmetic: AvatarCosmetic,
     #[serde(default)]
     pub network: NetworkConfig,
     #[serde(default)]
@@ -291,9 +380,19 @@ pub enum ClientMsg {
         custom_status: String,
         activity: ActivityInfo,
     },
-    /// Update user display profile accent color live.
+    /// Update user display profile accent color, profile picture, and icon cosmetic live.
+    /// `avatar_b64`: `None` leaves picture unchanged, `Some("")` removes picture, `Some(b64)` sets it.
     UpdateProfile {
         accent_color: [u8; 3],
+        #[serde(default)]
+        avatar_b64: Option<String>,
+        #[serde(default)]
+        avatar_cosmetic: Option<AvatarCosmetic>,
+    },
+    /// Update the server's profile picture (`None` or empty clears it).
+    UpdateServerIcon {
+        #[serde(default)]
+        icon_b64: Option<String>,
     },
     /// Create a new email+password account (server sends a 6-digit verification code via SMTP).
     AuthRegister {
@@ -353,6 +452,10 @@ pub enum ClientMsg {
         email: String,
         username: String,
         accent_color: [u8; 3],
+        #[serde(default)]
+        avatar_b64: Option<String>,
+        #[serde(default)]
+        avatar_cosmetic: AvatarCosmetic,
         pubkey: [u8; 32],
         hw_caps: HardwareCapabilities,
     },
@@ -375,6 +478,15 @@ pub enum ServerMsg {
         /// Recently-seen members who are currently offline.
         #[serde(default)]
         offline_members: Vec<OfflineMember>,
+        /// Optional custom server profile picture (resized base64 JPEG/PNG).
+        #[serde(default)]
+        server_icon_b64: Option<String>,
+    },
+    /// Server metadata (name / server profile picture) updated live for all members.
+    ServerUpdated {
+        server_name: String,
+        #[serde(default)]
+        server_icon_b64: Option<String>,
     },
     Error {
         message: String,
