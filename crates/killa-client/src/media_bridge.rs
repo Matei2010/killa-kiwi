@@ -137,6 +137,7 @@ pub struct MediaBridge {
     saved_deafened: Arc<AtomicBool>,
     saved_ptt: Arc<AtomicBool>,
     saved_loopback: Arc<AtomicBool>,
+    saved_master_volume: Arc<AtomicU32>,
     saved_audio_rx: Arc<RwLock<HashMap<UserId, AudioReceiverConfig>>>,
     saved_stream_vols: Arc<RwLock<HashMap<UserId, (f32, bool)>>>,
 
@@ -544,6 +545,7 @@ impl MediaBridge {
             saved_deafened: Arc::new(AtomicBool::new(false)),
             saved_ptt: Arc::new(AtomicBool::new(false)),
             saved_loopback: Arc::new(AtomicBool::new(false)),
+            saved_master_volume: Arc::new(AtomicU32::new(2.0f32.to_bits())),
             saved_audio_rx: Arc::new(RwLock::new(HashMap::new())),
             saved_stream_vols: Arc::new(RwLock::new(HashMap::new())),
             capturer: None,
@@ -616,6 +618,9 @@ impl MediaBridge {
             a.set_deafened(self.saved_deafened.load(Ordering::Relaxed));
             a.set_ptt_active(self.saved_ptt.load(Ordering::Relaxed));
             a.set_loopback_test(self.saved_loopback.load(Ordering::Relaxed));
+            a.set_master_volume(f32::from_bits(
+                self.saved_master_volume.load(Ordering::Relaxed),
+            ));
             for (&uid, acfg) in self.saved_audio_rx.read().iter() {
                 a.set_peer_receiver_config(uid, acfg.clone());
             }
@@ -674,6 +679,15 @@ impl MediaBridge {
         self.saved_loopback.store(on, Ordering::Relaxed);
         if let Some(a) = self.audio.read().as_ref() {
             a.set_loopback_test(on);
+        }
+    }
+
+    pub fn set_master_volume(&self, volume: f32) {
+        let clamped = volume.clamp(0.0, 5.0);
+        self.saved_master_volume
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        if let Some(a) = self.audio.read().as_ref() {
+            a.set_master_volume(clamped);
         }
     }
 

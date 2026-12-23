@@ -75,6 +75,52 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     );
     ui.add_space(10.0);
 
+    // Master Output Volume Boost card (default 200%, adjustable 0-500% with soft limiter)
+    section_card(
+        ui,
+        "MASTER OUTPUT VOLUME",
+        Some("Global app loudness (voice, streams & SFX) with built-in soft clipping protection"),
+        &pal,
+        |ui| {
+            let mut vol_pct = (app.master_output_volume * 100.0).round();
+            if ui
+                .add(
+                    egui::Slider::new(&mut vol_pct, 0.0..=500.0)
+                        .suffix("%")
+                        .text("Master Output Boost (0% – 500%)"),
+                )
+                .changed()
+            {
+                app.master_output_volume = (vol_pct / 100.0).clamp(0.0, 5.0);
+                app.media.set_master_volume(app.master_output_volume);
+                app.save_prefs();
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Quick Presets").size(11.5).color(pal.text_dim));
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for &(pct, lbl) in &[
+                            (1.0f32, "100%"),
+                            (2.0, "200%"),
+                            (3.5, "350%"),
+                            (5.0, "500%"),
+                        ] {
+                            let active = (app.master_output_volume - pct).abs() < 0.05;
+                            if segmented_button(ui, lbl, active, &pal).clicked() {
+                                app.master_output_volume = pct;
+                                app.media.set_master_volume(pct);
+                                app.save_prefs();
+                            }
+                        }
+                    });
+                });
+            });
+        },
+    );
+
+    ui.add_space(10.0);
     // Live mic meter card
     let meter = app.media.mic_meter();
     section_card(ui, "LIVE MIC METER", None, &pal, |ui| {
@@ -628,7 +674,7 @@ fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
             .color(pal.text),
     );
     ui.label(
-        RichText::new("Customize every friend independently: volume up to 300%, AI noise cancellation, jitter buffer & FPS cap.")
+        RichText::new("Customize every friend independently: volume up to 500%, AI noise cancellation, jitter buffer & FPS cap.")
             .size(12.0)
             .color(pal.text_dim),
     );
@@ -697,9 +743,18 @@ fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
     let mut acfg = app.audio_rx_cfgs.get(&target_id).cloned().unwrap_or_default();
     let mut a_changed = false;
     section_card(ui, "RECEIVER AUDIO DSP", None, &pal, |ui| {
-        a_changed |= ui
-            .add(egui::Slider::new(&mut acfg.volume, 0.0..=3.0).text("Volume (0–300%)"))
-            .changed();
+        let mut peer_pct = (acfg.volume * 100.0).round();
+        if ui
+            .add(
+                egui::Slider::new(&mut peer_pct, 0.0..=500.0)
+                    .suffix("%")
+                    .text("Volume (0–500%)"),
+            )
+            .changed()
+        {
+            acfg.volume = (peer_pct / 100.0).clamp(0.0, 5.0);
+            a_changed = true;
+        }
         a_changed |= toggle_row(ui, "Mute Participant Locally", None, &mut acfg.muted, &pal);
         ui.horizontal_wrapped(|ui| {
             ui.label(

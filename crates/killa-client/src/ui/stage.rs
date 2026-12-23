@@ -451,11 +451,20 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                         vis.widgets.inactive.bg_fill = pal.bg;
                                         vis.widgets.inactive.bg_stroke =
                                             Stroke::new(1.0, pal.border_strong);
-                                        ui.add_sized(
-                                            Vec2::new(92.0, 20.0),
-                                            egui::Slider::new(&mut rx_cfg.volume, 0.0..=2.0)
-                                                .show_value(false),
-                                        );
+                                        if ui
+                                            .add_sized(
+                                                Vec2::new(92.0, 20.0),
+                                                egui::Slider::new(&mut rx_cfg.volume, 0.0..=5.0)
+                                                    .show_value(false),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Stream audio: {:.0}%",
+                                                rx_cfg.volume * 100.0
+                                            ))
+                                            .changed()
+                                        {
+                                            changed = true;
+                                        }
                                     });
 
                                     ui.with_layout(

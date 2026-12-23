@@ -399,7 +399,7 @@ impl Default for AudioReceiverConfig {
 
 impl AudioReceiverConfig {
     pub fn clamp(&mut self) {
-        self.volume = self.volume.clamp(0.0, 3.0);
+        self.volume = self.volume.clamp(0.0, 5.0);
         self.noise_gate_db = self.noise_gate_db.clamp(-80.0, -10.0);
         self.high_pass_hz = self.high_pass_hz.clamp(0.0, 220.0);
         self.pan = self.pan.clamp(-1.0, 1.0);

@@ -45,6 +45,12 @@ struct ClientPrefs {
     share_spotify_activity: bool,
     #[serde(default)]
     custom_game_override: String,
+    #[serde(default = "default_master_output_volume")]
+    master_output_volume: f32,
+}
+
+fn default_master_output_volume() -> f32 {
+    2.0
 }
 
 fn default_auto_away_minutes() -> u32 {
@@ -149,6 +155,7 @@ pub struct KillaApp {
     pub am_speaking: bool,
     pub is_streaming: bool,
     pub mic_loopback_test: bool,
+    pub master_output_volume: f32,
 
     // Rendering & telemetry
     pub video_textures: HashMap<UserId, (u64, TextureHandle)>,
@@ -273,6 +280,10 @@ impl KillaApp {
             .as_ref()
             .map(|p| p.custom_game_override.clone())
             .unwrap_or_default();
+        let master_output_volume = saved
+            .as_ref()
+            .map(|p| p.master_output_volume.clamp(0.0, 5.0))
+            .unwrap_or(2.0);
         let my_accent = ui_custom.avatar_rgb;
 
         install_system_fallback_fonts(&cc.egui_ctx);
@@ -281,6 +292,7 @@ impl KillaApp {
 
         let (dummy_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let media = MediaBridge::new(dummy_tx);
+        media.set_master_volume(master_output_volume);
 
         // Register global hotkeys safely (non-fatal if another app already owns them).
         let hotkey_mgr = GlobalHotKeyManager::new().ok();
@@ -369,6 +381,7 @@ impl KillaApp {
             am_speaking: false,
             is_streaming: false,
             mic_loopback_test: false,
+            master_output_volume,
             video_textures: HashMap::new(),
             focused_stream: None,
             pip_streams: Vec::new(),
@@ -589,6 +602,7 @@ impl KillaApp {
             share_game_activity: self.share_game_activity,
             share_spotify_activity: self.share_spotify_activity,
             custom_game_override: self.custom_game_override.clone(),
+            master_output_volume: self.master_output_volume,
         };
         if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
             let _ = std::fs::write(path, json);

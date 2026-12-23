@@ -5,7 +5,7 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use killa_protocol::{AudioReceiverConfig, AudioSenderConfig, DenoiseMode, UserId};
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::audio_codec::{KillaOpusDecoder, KillaOpusEncoder, OPUS_SAMPLE_RATE};
@@ -77,6 +77,7 @@ pub struct AudioEngine {
     sender_cfg: Arc<RwLock<AudioSenderConfig>>,
     receiver_cfgs: Arc<RwLock<HashMap<UserId, AudioReceiverConfig>>>,
     stream_volumes: Arc<RwLock<HashMap<UserId, (f32, bool)>>>,
+    master_volume: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     ptt_active: Arc<AtomicBool>,
@@ -99,6 +100,7 @@ impl AudioEngine {
         let sender_cfg = Arc::new(RwLock::new(sender_cfg));
         let receiver_cfgs = Arc::new(RwLock::new(HashMap::new()));
         let stream_volumes = Arc::new(RwLock::new(HashMap::new()));
+        let master_volume = Arc::new(AtomicU32::new(2.0f32.to_bits()));
         let muted = Arc::new(AtomicBool::new(false));
         let deafened = Arc::new(AtomicBool::new(false));
         let ptt_active = Arc::new(AtomicBool::new(false));
@@ -171,6 +173,7 @@ impl AudioEngine {
         {
             let rx_cfgs = receiver_cfgs.clone();
             let st_vols = stream_volumes.clone();
+            let master_vol = master_volume.clone();
             let deaf_a = deafened.clone();
             let sfx_a = sfx_queue.clone();
             let out_buf = mix_out_buf.clone();
@@ -183,6 +186,7 @@ impl AudioEngine {
                         loopback_rx,
                         rx_cfgs,
                         st_vols,
+                        master_vol,
                         deaf_a,
                         sfx_a,
                         out_buf,
@@ -206,6 +210,7 @@ impl AudioEngine {
             sender_cfg,
             receiver_cfgs,
             stream_volumes,
+            master_volume,
             muted,
             deafened,
             ptt_active,
@@ -232,7 +237,12 @@ impl AudioEngine {
     pub fn set_stream_volume(&self, peer_id: UserId, volume: f32, muted: bool) {
         self.stream_volumes
             .write()
-            .insert(peer_id, (volume.clamp(0.0, 3.0), muted));
+            .insert(peer_id, (volume.clamp(0.0, 5.0), muted));
+    }
+
+    pub fn set_master_volume(&self, volume: f32) {
+        self.master_volume
+            .store(volume.clamp(0.0, 5.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn set_muted(&self, muted: bool) {
@@ -604,6 +614,7 @@ fn receiver_mixer_worker(
     loopback_rx: Receiver<Vec<f32>>,
     rx_cfgs: Arc<RwLock<HashMap<UserId, AudioReceiverConfig>>>,
     stream_vols: Arc<RwLock<HashMap<UserId, (f32, bool)>>>,
+    master_volume: Arc<AtomicU32>,
     deafened: Arc<AtomicBool>,
     sfx_queue: Arc<Mutex<VecDeque<f32>>>,
     mix_out_buf: Arc<Mutex<VecDeque<f32>>>,
@@ -749,9 +760,10 @@ fn receiver_mixer_worker(
             }
         }
 
-        // Soft limiter to prevent clipping when 6 loud friends speak simultaneously!
+        // Apply master output volume (default 200%, adjustable 0-500%) + soft limiter to prevent clipping!
+        let master_gain = f32::from_bits(master_volume.load(Ordering::Relaxed)).clamp(0.0, 5.0);
         for s in &mut mix {
-            *s = s.tanh();
+            *s = (*s * master_gain).tanh();
         }
 
         {
