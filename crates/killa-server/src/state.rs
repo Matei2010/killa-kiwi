@@ -12,6 +12,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::db::Database;
+use crate::mailer::SmtpConfig;
 use crate::sysmon::HostMonitor;
 
 #[derive(Debug, Clone)]
@@ -50,6 +51,7 @@ impl Default for VideoRelayStats {
 
 pub struct PeerState {
     pub id: UserId,
+    pub account_id: Option<i64>,
     pub info: RwLock<UserInfo>,
     pub conn: Connection,
     pub ctrl_tx: mpsc::Sender<ServerMsg>,
@@ -112,6 +114,10 @@ pub struct ServerState {
     pub egress_quota_bytes: u64,
     /// Optional GitHub `owner/repo` advertised to clients for automatic update checks.
     pub update_repo: String,
+    /// Require verified email+password accounts instead of guest `Hello`.
+    pub require_auth: bool,
+    /// Optional Gmail / SMTPS configuration for sending 6-digit verification codes.
+    pub smtp: Option<SmtpConfig>,
     pub db: Arc<Database>,
     pub peers: DashMap<UserId, Arc<PeerState>>,
     pub offline_members: DashMap<String, OfflineMember>,
@@ -121,12 +127,15 @@ pub struct ServerState {
 }
 
 impl ServerState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         server_name: String,
         invite_token: String,
         max_upload_mb: u64,
         egress_quota_bytes: u64,
         update_repo: String,
+        require_auth: bool,
+        smtp: Option<SmtpConfig>,
         db: Arc<Database>,
     ) -> Arc<Self> {
         let mk = current_utc_month_key();
@@ -148,6 +157,8 @@ impl ServerState {
             max_upload_mb,
             egress_quota_bytes,
             update_repo,
+            require_auth,
+            smtp,
             db,
             peers: DashMap::new(),
             offline_members: DashMap::new(),
@@ -157,7 +168,45 @@ impl ServerState {
         })
     }
 
+    /// Evict any existing stale/duplicate connection belonging to the same verified account.
+    pub fn evict_existing_account_sessions(&self, account_id: i64, keep_user_id: Option<UserId>) {
+        let stale: Vec<(UserId, quinn::Connection)> = self
+            .peers
+            .iter()
+            .filter(|e| {
+                e.value().account_id == Some(account_id) && Some(*e.key()) != keep_user_id
+            })
+            .map(|e| (*e.key(), e.value().conn.clone()))
+            .collect();
+        for (old_id, old_conn) in stale {
+            self.peers.remove(&old_id);
+            old_conn.close(1u32.into(), b"signed in from another session");
+            self.broadcast_ctrl(ServerMsg::UserLeft { user_id: old_id }, keep_user_id);
+        }
+    }
+
     pub fn snapshot_offline_members(&self) -> Vec<OfflineMember> {
+        if self.require_auth {
+            let online_acc_ids: std::collections::HashSet<i64> = self
+                .peers
+                .iter()
+                .filter_map(|e| e.value().account_id)
+                .collect();
+            let mut list: Vec<OfflineMember> = self
+                .db
+                .list_verified_accounts()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|a| !online_acc_ids.contains(&a.id))
+                .map(|a| OfflineMember {
+                    name: a.username,
+                    accent_color: a.accent_color,
+                    last_seen_unix_ms: a.last_seen_unix_ms,
+                })
+                .collect();
+            list.sort_by(|a, b| b.last_seen_unix_ms.cmp(&a.last_seen_unix_ms));
+            return list;
+        }
         let mut list: Vec<OfflineMember> = self
             .offline_members
             .iter()

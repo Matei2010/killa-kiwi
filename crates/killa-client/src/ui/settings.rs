@@ -1813,19 +1813,48 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     });
 
     ui.add_space(12.0);
-    if ui
-        .add(
-            egui::Button::new(
-                RichText::new("Disconnect from Server")
-                    .strong()
-                    .color(Color32::WHITE),
-            )
-            .fill(pal.crimson)
-            .corner_radius(CornerRadius::same(10))
-            .min_size(Vec2::new(200.0, 36.0)),
-        )
-        .clicked()
-    {
-        app.disconnect();
+    if !app.auth_email.is_empty() {
+        ui.label(
+            RichText::new(format!(
+                "Signed in as {} ({})",
+                app.username, app.auth_email
+            ))
+            .size(12.0)
+            .color(pal.text_dim),
+        );
+        ui.add_space(6.0);
     }
+    ui.horizontal(|ui| {
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("Disconnect")
+                        .strong()
+                        .color(pal.text),
+                )
+                .fill(pal.card)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(10))
+                .min_size(Vec2::new(140.0, 36.0)),
+            )
+            .clicked()
+        {
+            app.disconnect();
+        }
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("Sign Out")
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(pal.crimson)
+                .corner_radius(CornerRadius::same(10))
+                .min_size(Vec2::new(140.0, 36.0)),
+            )
+            .clicked()
+        {
+            app.sign_out();
+        }
+    });
 }

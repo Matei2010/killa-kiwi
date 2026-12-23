@@ -21,7 +21,14 @@ object KillaNative {
         }
     }
 
-    external fun nativeConnect(invite: String, username: String): Boolean
+    external fun nativeAuthLogin(invite: String, email: String, password: String): Boolean
+    external fun nativeAuthRegister(invite: String, email: String, username: String, password: String): Boolean
+    external fun nativeAuthVerify(invite: String, email: String, code: String): Boolean
+    external fun nativeAuthResendCode(invite: String, email: String): Boolean
+    external fun nativeAuthResumeSession(invite: String, sessionToken: String): Boolean
+    external fun nativeAuthRequestReset(invite: String, email: String): Boolean
+    external fun nativeAuthConfirmReset(invite: String, email: String, code: String, newPassword: String): Boolean
+    external fun nativeSignOut(sessionToken: String)
     external fun nativeDisconnect()
     external fun nativeSendMessage(channelId: Long, content: String, encrypted: Boolean)
     external fun nativeSetPresence(presence: String, customStatus: String)
@@ -67,6 +74,11 @@ data class KillaSnapshot(
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val statusError: String? = null,
+    val authInfoMsg: String? = null,
+    val authStage: String = "signin",
+    val authEmail: String = "",
+    val authUsername: String = "",
+    val authSessionToken: String = "",
     val serverName: String = "",
     val myUserId: Long? = null,
     val rttMs: Float = 0f,
@@ -189,6 +201,11 @@ fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
             connected = root.optBoolean("connected", false),
             connecting = root.optBoolean("connecting", false),
             statusError = if (root.isNull("status_error")) null else root.optString("status_error"),
+            authInfoMsg = if (root.isNull("auth_info_msg")) null else root.optString("auth_info_msg"),
+            authStage = root.optString("auth_stage", "signin"),
+            authEmail = root.optString("auth_email", ""),
+            authUsername = root.optString("auth_username", ""),
+            authSessionToken = root.optString("auth_session_token", ""),
             serverName = root.optString("server_name", "Killa Kiwi HQ"),
             myUserId = if (root.isNull("my_user_id")) null else root.optLong("my_user_id"),
             rttMs = root.optDouble("rtt_ms", 0.0).toFloat(),

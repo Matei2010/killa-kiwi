@@ -1,5 +1,7 @@
+pub mod auth;
 pub mod db;
 pub mod handler;
+pub mod mailer;
 pub mod sfu;
 pub mod state;
 pub mod sysmon;
@@ -31,6 +33,8 @@ pub struct ServerConfigOpts {
     pub egress_quota_gb: u64,
     /// Optional GitHub `owner/repo` advertised to clients for auto-updates.
     pub update_repo: String,
+    /// Require verified email + password accounts (true on VPS; false on 1-click local test server).
+    pub require_auth: bool,
 }
 
 pub struct RunningServer {
@@ -62,12 +66,25 @@ pub async fn start_server(opts: ServerConfigOpts) -> Result<RunningServer> {
 
     let db = Arc::new(Database::open(&opts.data_dir)?);
     let quota_bytes = opts.egress_quota_gb.max(1).saturating_mul(1024 * 1024 * 1024);
+    let smtp = mailer::SmtpConfig::from_env();
+    if let Some(s) = &smtp {
+        info!(
+            "SMTP verification mailer ACTIVE via {}:{} as {}",
+            s.host, s.port, s.username
+        );
+    } else if opts.require_auth {
+        tracing::warn!(
+            "SMTP mailer NOT configured (set KILLA_SMTP_USER & KILLA_SMTP_PASS in /etc/killa-kiwi/smtp.env)"
+        );
+    }
     let state = ServerState::new(
         opts.server_name,
         token.clone(),
         opts.max_upload_mb,
         quota_bytes,
         opts.update_repo,
+        opts.require_auth,
+        smtp,
         db,
     );
 

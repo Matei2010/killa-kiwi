@@ -20,12 +20,18 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
-/// Full JSON snapshot polled by Kotlin Jetpack Compose at ~10 Hz (zero JNI callback hazards).
+/// Full JSON snapshot polled by Kotlin Jetpack Compose at ~10 Hz.
 #[derive(Debug, Clone, Serialize, Default)]
 struct AndroidUiSnapshot {
     connected: bool,
     connecting: bool,
     status_error: Option<String>,
+    auth_info_msg: Option<String>,
+    /// "signin", "verify", "confirm_reset"
+    auth_stage: String,
+    auth_email: String,
+    auth_username: String,
+    auth_session_token: String,
     server_name: String,
     my_user_id: Option<UserId>,
     rtt_ms: f32,
@@ -44,6 +50,7 @@ enum CtrlCmd {
 }
 
 struct SessionHandle {
+    invite_key: String,
     cmd_tx: mpsc::UnboundedSender<CtrlCmd>,
     room_cipher: Option<RoomCipher>,
 }
@@ -66,6 +73,7 @@ fn state() -> &'static Arc<Mutex<AndroidUiSnapshot>> {
     STATE.get_or_init(|| {
         Arc::new(Mutex::new(AndroidUiSnapshot {
             e2ee_enabled: true,
+            auth_stage: "signin".into(),
             ..Default::default()
         }))
     })
@@ -139,10 +147,11 @@ fn derive_room_cipher(invite: &InviteLink) -> RoomCipher {
     RoomCipher::from_raw_key(1, key)
 }
 
+/// CRITICAL: Little-endian u32 length framing — MUST match `killa-server/src/handler.rs`!
 async fn write_ctrl(send: &mut quinn::SendStream, msg: &ClientMsg) -> Result<()> {
     let payload = serde_json::to_vec(msg)?;
     let len = payload.len() as u32;
-    send.write_all(&len.to_be_bytes()).await?;
+    send.write_all(&len.to_le_bytes()).await?;
     send.write_all(&payload).await?;
     Ok(())
 }
@@ -154,7 +163,7 @@ async fn read_ctrl(recv: &mut quinn::RecvStream) -> Result<Option<ServerMsg>> {
         Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
         Err(e) => return Err(e.into()),
     }
-    let len = u32::from_be_bytes(len_buf) as usize;
+    let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_CONTROL_MSG_BYTES {
         anyhow::bail!("invalid control frame length: {len}");
     }
@@ -163,9 +172,14 @@ async fn read_ctrl(recv: &mut quinn::RecvStream) -> Result<Option<ServerMsg>> {
     Ok(Some(serde_json::from_slice(&buf)?))
 }
 
+/// Mobile-hardened QUIC config:
+/// - `initial_mtu(1200)` + `mtu_discovery_config(None)` avoids silent UDP packet drops on 4G/5G CGNAT/NAT64.
+/// - `keep_alive_interval(3s)` keeps aggressive mobile carrier UDP NAT bindings open.
 fn build_client_config(pin: [u8; 32]) -> Result<quinn::ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut tls = rustls::ClientConfig::builder()
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedCertVerifier {
             expected_sha256: pin,
@@ -174,24 +188,27 @@ fn build_client_config(pin: [u8; 32]) -> Result<quinn::ClientConfig> {
     tls.alpn_protocols = vec![QUIC_ALPN.to_vec()];
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
-    transport.max_idle_timeout(Some(Duration::from_secs(20).try_into()?));
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
+    transport.keep_alive_interval(Some(Duration::from_secs(3)));
+    transport.max_idle_timeout(Some(Duration::from_secs(25).try_into()?));
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }
 
-fn resolve_addr(invite: &InviteLink) -> Result<SocketAddr> {
+fn resolve_addrs(invite: &InviteLink) -> Result<Vec<SocketAddr>> {
     let target = format!("{}:{}", invite.host, invite.port);
     let mut addrs: Vec<SocketAddr> = target
         .to_socket_addrs()
         .with_context(|| format!("DNS lookup failed for {target}"))?
         .collect();
     addrs.sort_by_key(|a| if a.is_ipv4() { 0 } else { 1 });
-    addrs
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("No address resolved for {target}"))
+    if addrs.is_empty() {
+        anyhow::bail!("No address resolved for {target}");
+    }
+    Ok(addrs)
 }
 
 fn encrypt_chat_str(cipher: &RoomCipher, text: &str) -> String {
@@ -222,6 +239,44 @@ fn apply_server_msg(
 ) {
     let mut st = state().lock();
     match msg {
+        ServerMsg::AuthChallenge { email, message } => {
+            st.connecting = false;
+            st.auth_email = email;
+            st.auth_stage = "verify".into();
+            st.auth_info_msg = Some(message);
+            st.status_error = None;
+        }
+        ServerMsg::AuthResetSent { email, message } => {
+            st.connecting = false;
+            st.auth_email = email;
+            st.auth_stage = "confirm_reset".into();
+            st.auth_info_msg = Some(message);
+            st.status_error = None;
+        }
+        ServerMsg::AuthSuccess {
+            session_token,
+            email,
+            username,
+        } => {
+            st.auth_session_token = session_token;
+            st.auth_email = email;
+            st.auth_username = username;
+            st.auth_info_msg = None;
+            st.status_error = None;
+        }
+        ServerMsg::AuthError { message } => {
+            st.connecting = false;
+            if message.starts_with("Password updated!") {
+                st.auth_stage = "signin".into();
+                st.auth_info_msg = Some(message);
+                st.status_error = None;
+            } else {
+                if message.contains("Session expired") {
+                    st.auth_session_token.clear();
+                }
+                st.status_error = Some(message);
+            }
+        }
         ServerMsg::Welcome {
             user_id,
             server_name,
@@ -234,6 +289,8 @@ fn apply_server_msg(
             st.connected = true;
             st.connecting = false;
             st.status_error = None;
+            st.auth_info_msg = None;
+            st.auth_stage = "signin".into();
             st.my_user_id = Some(user_id);
             st.server_name = server_name;
             for ch in &channels {
@@ -341,61 +398,101 @@ fn apply_server_msg(
     }
 }
 
-fn start_connect(invite_str: String, username: String) -> Result<()> {
-    let invite = InviteLink::parse(&invite_str)?;
+fn mobile_hw_caps() -> HardwareCapabilities {
+    HardwareCapabilities {
+        gpu_name: "Android".into(),
+        adapter_vendor: "Mobile".into(),
+        codecs: Vec::new(),
+    }
+}
+
+fn send_or_start_auth(invite_str: String, initial_msg: ClientMsg) -> Result<()> {
+    let invite = InviteLink::parse(invite_str.trim())?;
+    let inv_key = format!("{}:{}/{}", invite.host, invite.port, invite.token);
+
+    // Reuse existing open QUIC auth stream to the same server if still alive!
+    {
+        let guard = session_slot().lock();
+        if let Some(existing) = guard.as_ref() {
+            if existing.invite_key == inv_key {
+                if existing.cmd_tx.send(CtrlCmd::Send(initial_msg.clone())).is_ok() {
+                    let mut st = state().lock();
+                    st.connecting = true;
+                    st.status_error = None;
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     let cipher = derive_room_cipher(&invite);
-    let keys = IdentityKeyPair::generate();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CtrlCmd>();
 
-    // Disconnect any previous session first.
     if let Some(old) = session_slot().lock().take() {
         let _ = old.cmd_tx.send(CtrlCmd::Disconnect);
     }
 
     {
         let mut st = state().lock();
-        *st = AndroidUiSnapshot {
-            connected: false,
-            connecting: true,
-            e2ee_enabled: true,
-            ..Default::default()
-        };
+        st.connected = false;
+        st.connecting = true;
+        st.status_error = None;
+        st.e2ee_enabled = true;
     }
 
     *session_slot().lock() = Some(SessionHandle {
+        invite_key: inv_key,
         cmd_tx: cmd_tx.clone(),
         room_cipher: Some(cipher.clone()),
     });
 
     rt().spawn(async move {
         let run = async {
-            let addr = resolve_addr(&invite)?;
-            let bind_addr: SocketAddr = if addr.is_ipv6() {
-                "[::]:0".parse()?
-            } else {
-                "0.0.0.0:0".parse()?
-            };
-            let mut ep = quinn::Endpoint::client(bind_addr)?;
-            ep.set_default_client_config(build_client_config(invite.cert_pin)?);
+            let addrs = resolve_addrs(&invite)?;
+            let mut last_err = anyhow::anyhow!("QUIC connect failed");
+            let mut connected_conn = None;
 
-            let connecting = ep.connect(addr, "killa-kiwi.local")?;
-            let conn = tokio::time::timeout(Duration::from_secs(12), connecting)
-                .await
-                .map_err(|_| anyhow::anyhow!("QUIC connect timed out"))??;
+            for addr in addrs {
+                // On mobile data (4G/5G NAT64 / CGNAT), try matching family socket cleanly.
+                let bind_addr: SocketAddr = if addr.is_ipv6() {
+                    "[::]:0".parse()?
+                } else {
+                    "0.0.0.0:0".parse()?
+                };
+                let mut ep = match quinn::Endpoint::client(bind_addr) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        last_err = e.into();
+                        continue;
+                    }
+                };
+                ep.set_default_client_config(build_client_config(invite.cert_pin)?);
+                match ep.connect(addr, "killa-kiwi.local") {
+                    Ok(connecting) => {
+                        match tokio::time::timeout(Duration::from_secs(15), connecting).await {
+                            Ok(Ok(conn)) => {
+                                connected_conn = Some(conn);
+                                break;
+                            }
+                            Ok(Err(e)) => {
+                                last_err = anyhow::anyhow!("QUIC handshake failed ({addr}): {e}");
+                            }
+                            Err(_) => {
+                                last_err = anyhow::anyhow!(
+                                    "QUIC timed out ({addr}) — carrier may block UDP 7777 or network switched"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = e.into();
+                    }
+                }
+            }
 
+            let conn = connected_conn.ok_or(last_err)?;
             let (mut send, mut recv) = conn.open_bi().await?;
-            let hello = ClientMsg::Hello {
-                invite_token: invite.token.clone(),
-                username,
-                pubkey: keys.public_bytes(),
-                hw_caps: HardwareCapabilities {
-                    gpu_name: "Android".into(),
-                    adapter_vendor: "Mobile".into(),
-                    codecs: Vec::new(),
-                },
-                accent_color: [163, 230, 0],
-            };
-            write_ctrl(&mut send, &hello).await?;
+            write_ctrl(&mut send, &initial_msg).await?;
 
             let mut ping_interval = tokio::time::interval(Duration::from_secs(4));
             let mut last_ping_sent = Instant::now();
@@ -415,8 +512,10 @@ fn start_connect(invite_str: String, username: String) -> Result<()> {
                         }
                     }
                     _ = ping_interval.tick() => {
-                        last_ping_sent = Instant::now();
-                        let _ = write_ctrl(&mut send, &ClientMsg::Ping { nonce: 1, client_time_us: 0 }).await;
+                        if state().lock().connected {
+                            last_ping_sent = Instant::now();
+                            let _ = write_ctrl(&mut send, &ClientMsg::Ping { nonce: 1, client_time_us: 0 }).await;
+                        }
                     }
                     res = read_ctrl(&mut recv) => {
                         match res? {
@@ -440,27 +539,18 @@ fn start_connect(invite_str: String, username: String) -> Result<()> {
         if let Err(e) = run {
             st.status_error = Some(format!("{e}"));
         }
+        *session_slot().lock() = None;
     });
 
     Ok(())
 }
 
-#[no_mangle]
-pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeConnect(
-    mut env: JNIEnv,
-    _class: JClass,
-    invite: JString,
-    username: JString,
-) -> jboolean {
-    let inv: String = match env.get_string(&invite) {
-        Ok(s) => s.into(),
-        Err(_) => return JNI_FALSE,
-    };
-    let name: String = match env.get_string(&username) {
-        Ok(s) => s.into(),
-        Err(_) => "AndroidUser".into(),
-    };
-    match start_connect(inv, name) {
+fn jstr(env: &mut JNIEnv, s: &JString) -> String {
+    env.get_string(s).map(|v| v.into()).unwrap_or_default()
+}
+
+fn wrap_auth_call(res: Result<()>) -> jboolean {
+    match res {
         Ok(()) => JNI_TRUE,
         Err(e) => {
             let mut st = state().lock();
@@ -470,6 +560,189 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeConnect(
             JNI_FALSE
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthLogin(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    email: JString,
+    password: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let em = jstr(&mut env, &email);
+    let pw = jstr(&mut env, &password);
+    let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    let keys = IdentityKeyPair::generate();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthLogin {
+            invite_token: token,
+            email: em,
+            password: pw,
+            pubkey: keys.public_bytes(),
+            hw_caps: mobile_hw_caps(),
+        },
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthRegister(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    email: JString,
+    username: JString,
+    password: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let em = jstr(&mut env, &email);
+    let un = jstr(&mut env, &username);
+    let pw = jstr(&mut env, &password);
+    let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthRegister {
+            invite_token: token,
+            email: em,
+            username: un,
+            password: pw,
+            accent_color: [163, 230, 0],
+        },
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthVerify(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    email: JString,
+    code: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let em = jstr(&mut env, &email);
+    let cd = jstr(&mut env, &code);
+    let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    let keys = IdentityKeyPair::generate();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthVerify {
+            invite_token: token,
+            email: em,
+            code: cd,
+            pubkey: keys.public_bytes(),
+            hw_caps: mobile_hw_caps(),
+        },
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthResendCode(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    email: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let em = jstr(&mut env, &email);
+    let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthResendCode {
+            invite_token: token,
+            email: em,
+        },
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthResumeSession(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    session_token: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let tok = jstr(&mut env, &session_token);
+    let inv_tok = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    let keys = IdentityKeyPair::generate();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthSession {
+            invite_token: inv_tok,
+            session_token: tok,
+            pubkey: keys.public_bytes(),
+            hw_caps: mobile_hw_caps(),
+        },
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthRequestReset(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    email: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let em = jstr(&mut env, &email);
+    let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthRequestReset {
+            invite_token: token,
+            email: em,
+        },
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthConfirmReset(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    email: JString,
+    code: JString,
+    new_password: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let em = jstr(&mut env, &email);
+    let cd = jstr(&mut env, &code);
+    let pw = jstr(&mut env, &new_password);
+    let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthConfirmReset {
+            invite_token: token,
+            email: em,
+            code: cd,
+            new_password: pw,
+        },
+    ))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeSignOut(
+    mut env: JNIEnv,
+    _class: JClass,
+    session_token: JString,
+) {
+    let tok = jstr(&mut env, &session_token);
+    if let Some(s) = session_slot().lock().take() {
+        if !tok.is_empty() {
+            let _ = s.cmd_tx.send(CtrlCmd::Send(ClientMsg::AuthLogout {
+                session_token: tok,
+            }));
+        }
+        let _ = s.cmd_tx.send(CtrlCmd::Disconnect);
+    }
+    let mut st = state().lock();
+    st.connected = false;
+    st.connecting = false;
+    st.auth_session_token.clear();
+    st.auth_stage = "signin".into();
 }
 
 #[no_mangle]
@@ -493,10 +766,7 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeSendMessage(
     content: JString,
     encrypted: jboolean,
 ) {
-    let Ok(text_j) = env.get_string(&content) else {
-        return;
-    };
-    let text: String = text_j.into();
+    let text = jstr(&mut env, &content);
     if text.trim().is_empty() {
         return;
     }
@@ -530,14 +800,8 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeSetPresence(
     presence: JString,
     custom_status: JString,
 ) {
-    let p_str: String = env
-        .get_string(&presence)
-        .map(|s| s.into())
-        .unwrap_or_default();
-    let cs_str: String = env
-        .get_string(&custom_status)
-        .map(|s| s.into())
-        .unwrap_or_default();
+    let p_str = jstr(&mut env, &presence);
+    let cs_str = jstr(&mut env, &custom_status);
     let p = match p_str.as_str() {
         "away" => PresenceStatus::Away,
         "dnd" => PresenceStatus::DoNotDisturb,

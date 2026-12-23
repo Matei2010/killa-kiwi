@@ -117,6 +117,36 @@ impl Database {
                 blob_download_bytes INTEGER NOT NULL DEFAULT 0,
                 control_bytes INTEGER NOT NULL DEFAULT 0
             );
+
+            CREATE TABLE IF NOT EXISTS accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                email TEXT NOT NULL UNIQUE,
+                username TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                verified INTEGER NOT NULL DEFAULT 0,
+                accent_r INTEGER NOT NULL DEFAULT 163,
+                accent_g INTEGER NOT NULL DEFAULT 230,
+                accent_b INTEGER NOT NULL DEFAULT 0,
+                created_unix_ms INTEGER NOT NULL,
+                last_seen_unix_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS verification_codes (
+                email TEXT NOT NULL,
+                purpose TEXT NOT NULL,
+                code TEXT NOT NULL,
+                expires_unix_ms INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (email, purpose)
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                account_id INTEGER NOT NULL,
+                created_unix_ms INTEGER NOT NULL,
+                last_used_unix_ms INTEGER NOT NULL,
+                FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
+            );
             ",
         )?;
 
@@ -559,6 +589,282 @@ impl Database {
         )?;
         Ok(r)
     }
+
+    pub fn create_or_update_unverified_account(
+        &self,
+        email: &str,
+        username: &str,
+        password_hash: &str,
+        accent: [u8; 3],
+    ) -> std::result::Result<AccountRow, String> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+
+        // Check if email already exists
+        let existing_email: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, verified FROM accounts WHERE lower(email) = lower(?1)",
+                params![email],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+
+        if let Some((eid, verified)) = existing_email {
+            if verified != 0 {
+                return Err("An account with this email already exists. Please Sign In.".into());
+            }
+            // Check username collision against other accounts
+            let name_taken: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM accounts WHERE lower(username) = lower(?1) AND id != ?2",
+                    params![username, eid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap_or(0)
+                > 0;
+            if name_taken {
+                return Err("That username is already taken. Choose another one.".into());
+            }
+            conn.execute(
+                "UPDATE accounts SET username = ?1, password_hash = ?2, accent_r = ?3, accent_g = ?4, accent_b = ?5, last_seen_unix_ms = ?6 WHERE id = ?7",
+                params![username, password_hash, accent[0] as i64, accent[1] as i64, accent[2] as i64, now, eid],
+            )
+            .map_err(|e| format!("DB error: {e}"))?;
+            return Self::query_account_by_id_locked(&conn, eid)
+                .ok_or_else(|| "Account lookup failed".into());
+        }
+
+        // Check username collision against existing accounts
+        let existing_name: Option<(i64, i64)> = conn
+            .query_row(
+                "SELECT id, verified FROM accounts WHERE lower(username) = lower(?1)",
+                params![username],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        if let Some((nid, verified)) = existing_name {
+            if verified != 0 {
+                return Err("That username is already taken. Choose another one.".into());
+            }
+            // Reclaim stale unverified username
+            let _ = conn.execute("DELETE FROM accounts WHERE id = ?1", params![nid]);
+        }
+
+        conn.execute(
+            "INSERT INTO accounts (email, username, password_hash, verified, accent_r, accent_g, accent_b, created_unix_ms, last_seen_unix_ms)
+             VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                email,
+                username,
+                password_hash,
+                accent[0] as i64,
+                accent[1] as i64,
+                accent[2] as i64,
+                now,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed creating account: {e}"))?;
+        let id = conn.last_insert_rowid();
+        Self::query_account_by_id_locked(&conn, id).ok_or_else(|| "Account lookup failed".into())
+    }
+
+    fn query_account_by_id_locked(conn: &Connection, id: i64) -> Option<AccountRow> {
+        conn.query_row(
+            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms
+             FROM accounts WHERE id = ?1",
+            params![id],
+            Self::map_account_row,
+        )
+        .ok()
+    }
+
+    fn map_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AccountRow> {
+        Ok(AccountRow {
+            id: r.get(0)?,
+            email: r.get(1)?,
+            username: r.get(2)?,
+            password_hash: r.get(3)?,
+            verified: r.get::<_, i64>(4)? != 0,
+            accent_color: [
+                r.get::<_, i64>(5)?.clamp(0, 255) as u8,
+                r.get::<_, i64>(6)?.clamp(0, 255) as u8,
+                r.get::<_, i64>(7)?.clamp(0, 255) as u8,
+            ],
+            last_seen_unix_ms: r.get(8)?,
+        })
+    }
+
+    pub fn find_account_by_email(&self, email: &str) -> Option<AccountRow> {
+        let conn = self.conn.lock();
+        conn.query_row(
+            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms
+             FROM accounts WHERE lower(email) = lower(?1)",
+            params![email],
+            Self::map_account_row,
+        )
+        .ok()
+    }
+
+    pub fn mark_account_verified(&self, account_id: i64) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE accounts SET verified = 1, last_seen_unix_ms = ?1 WHERE id = ?2",
+            params![now, account_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_account_password(&self, email: &str, new_hash: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "UPDATE accounts SET password_hash = ?1, verified = 1 WHERE lower(email) = lower(?2)",
+            params![new_hash, email],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_account_accent(&self, account_id: i64, accent: [u8; 3]) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "UPDATE accounts SET accent_r = ?1, accent_g = ?2, accent_b = ?3 WHERE id = ?4",
+            params![accent[0] as i64, accent[1] as i64, accent[2] as i64, account_id],
+        );
+    }
+
+    pub fn touch_account_last_seen(&self, account_id: i64) {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+        let _ = conn.execute(
+            "UPDATE accounts SET last_seen_unix_ms = ?1 WHERE id = ?2",
+            params![now, account_id],
+        );
+    }
+
+    pub fn list_verified_accounts(&self) -> Result<Vec<AccountRow>> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, email, username, password_hash, verified, accent_r, accent_g, accent_b, last_seen_unix_ms
+             FROM accounts WHERE verified = 1 ORDER BY last_seen_unix_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([], Self::map_account_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn upsert_verification_code(
+        &self,
+        email: &str,
+        purpose: &str,
+        code: &str,
+        ttl_secs: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock();
+        let expires = Utc::now().timestamp_millis() + ttl_secs * 1000;
+        conn.execute(
+            "INSERT INTO verification_codes (email, purpose, code, expires_unix_ms, attempts)
+             VALUES (lower(?1), ?2, ?3, ?4, 0)
+             ON CONFLICT(email, purpose) DO UPDATE SET
+               code = excluded.code,
+               expires_unix_ms = excluded.expires_unix_ms,
+               attempts = 0",
+            params![email, purpose, code, expires],
+        )?;
+        Ok(())
+    }
+
+    pub fn verify_and_consume_code(
+        &self,
+        email: &str,
+        purpose: &str,
+        input_code: &str,
+    ) -> std::result::Result<(), &'static str> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+        let row: Option<(String, i64, i64)> = conn
+            .query_row(
+                "SELECT code, expires_unix_ms, attempts FROM verification_codes WHERE email = lower(?1) AND purpose = ?2",
+                params![email, purpose],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        let Some((expected, expires, attempts)) = row else {
+            return Err("No active verification code found. Click Resend Code.");
+        };
+        if now > expires {
+            let _ = conn.execute(
+                "DELETE FROM verification_codes WHERE email = lower(?1) AND purpose = ?2",
+                params![email, purpose],
+            );
+            return Err("Verification code expired (15 min). Click Resend Code.");
+        }
+        if attempts >= 5 {
+            return Err("Too many wrong attempts. Click Resend Code for a new code.");
+        }
+        let clean_in: String = input_code.chars().filter(|c| c.is_ascii_digit()).collect();
+        if clean_in != expected {
+            let _ = conn.execute(
+                "UPDATE verification_codes SET attempts = attempts + 1 WHERE email = lower(?1) AND purpose = ?2",
+                params![email, purpose],
+            );
+            return Err("Invalid 6-digit code. Please check your email and try again.");
+        }
+        let _ = conn.execute(
+            "DELETE FROM verification_codes WHERE email = lower(?1) AND purpose = ?2",
+            params![email, purpose],
+        );
+        Ok(())
+    }
+
+    pub fn create_session(&self, account_id: i64, token: &str) -> Result<()> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO sessions (token, account_id, created_unix_ms, last_used_unix_ms) VALUES (?1, ?2, ?3, ?4)",
+            params![token, account_id, now, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn resolve_session(&self, token: &str) -> Option<AccountRow> {
+        let conn = self.conn.lock();
+        let acc_id: i64 = conn
+            .query_row(
+                "SELECT account_id FROM sessions WHERE token = ?1",
+                params![token],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let now = Utc::now().timestamp_millis();
+        let _ = conn.execute(
+            "UPDATE sessions SET last_used_unix_ms = ?1 WHERE token = ?2",
+            params![now, token],
+        );
+        Self::query_account_by_id_locked(&conn, acc_id).filter(|a| a.verified)
+    }
+
+    pub fn delete_session(&self, token: &str) {
+        let conn = self.conn.lock();
+        let _ = conn.execute("DELETE FROM sessions WHERE token = ?1", params![token]);
+    }
+
+    pub fn delete_sessions_for_account(&self, account_id: i64) {
+        let conn = self.conn.lock();
+        let _ = conn.execute("DELETE FROM sessions WHERE account_id = ?1", params![account_id]);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AccountRow {
+    pub id: i64,
+    pub email: String,
+    pub username: String,
+    pub password_hash: String,
+    pub verified: bool,
+    pub accent_color: [u8; 3],
+    pub last_seen_unix_ms: i64,
 }
 
 #[derive(Debug, Clone)]

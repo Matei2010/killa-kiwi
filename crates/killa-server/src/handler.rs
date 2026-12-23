@@ -13,6 +13,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::auth;
+use crate::mailer;
 use crate::sfu::route_datagram;
 use crate::state::{PeerState, ServerState, Subscription};
 
@@ -36,6 +38,47 @@ async fn read_json_frame<T: serde::de::DeserializeOwned>(recv: &mut RecvStream) 
     Ok(serde_json::from_slice(&buf)?)
 }
 
+struct AuthedJoin {
+    account_id: Option<i64>,
+    display_name: String,
+    pubkey: [u8; 32],
+    hw_caps: killa_protocol::HardwareCapabilities,
+    accent_color: [u8; 3],
+    auth_success: Option<(String, String, String)>, // (session_token, email, username)
+}
+
+async fn send_verification_code_email(
+    state: &ServerState,
+    email: &str,
+    username: &str,
+    purpose: &str,
+    is_reset: bool,
+) -> std::result::Result<String, String> {
+    let code = auth::generate_6_digit_code();
+    state
+        .db
+        .upsert_verification_code(email, purpose, &code, 15 * 60)
+        .map_err(|e| format!("Failed saving verification code: {e}"))?;
+
+    if let Some(smtp) = &state.smtp {
+        match mailer::send_code_email(smtp, email, username, &code, is_reset).await {
+            Ok(()) => {
+                info!("sent {purpose} code email to {email}");
+                Ok(format!(
+                    "We sent a 6-digit code to {email}. Check your inbox (and spam folder)."
+                ))
+            }
+            Err(e) => {
+                warn!("SMTP delivery failed for {email}: {e}");
+                Err(format!("Failed sending email: {e}"))
+            }
+        }
+    } else {
+        warn!("SMTP not configured! Admin fallback {purpose} code for {email}: {code}");
+        Err("Email sending is not configured on the VPS yet. Ask the server owner to add KILLA_SMTP_USER & KILLA_SMTP_PASS.".into())
+    }
+}
+
 pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     let remote = conn.remote_address();
     let (mut send, mut recv) = match conn.accept_bi().await {
@@ -46,66 +89,374 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         }
     };
 
-    let hello: ClientMsg = match read_json_frame(&mut recv).await {
-        Ok(m) => m,
-        Err(e) => {
-            debug!("bad Hello from {remote}: {e}");
-            return;
+    // Pre-authentication handshake loop: allows Register -> Verify / Resend / Reset / Login / Session
+    // on the same TLS-pinned QUIC stream until the user is verified and enters the room.
+    let joined: AuthedJoin = loop {
+        let msg: ClientMsg = match read_json_frame(&mut recv).await {
+            Ok(m) => m,
+            Err(e) => {
+                debug!("pre-auth stream closed from {remote}: {e}");
+                return;
+            }
+        };
+
+        match msg {
+            ClientMsg::Hello {
+                username,
+                invite_token,
+                pubkey,
+                hw_caps,
+                accent_color,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ServerMsg::AuthError {
+                            message: "Invalid invite link / server token.".into(),
+                        },
+                    )
+                    .await;
+                    warn!("rejected invalid invite token from {remote}");
+                    return;
+                }
+                if state.require_auth {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ServerMsg::AuthError {
+                            message: "This server requires an account. Please update Killa Kiwi (v0.8.0+) and Sign In or Create Account.".into(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let clean = username.trim();
+                let display_name = if clean.is_empty() {
+                    "KillaGuest".to_string()
+                } else {
+                    clean.chars().take(32).collect()
+                };
+                break AuthedJoin {
+                    account_id: None,
+                    display_name,
+                    pubkey,
+                    hw_caps,
+                    accent_color,
+                    auth_success: None,
+                };
+            }
+            ClientMsg::AuthRegister {
+                invite_token,
+                email,
+                username,
+                password,
+                accent_color,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ServerMsg::AuthError {
+                            message: "Invalid invite link / server token.".into(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let norm_email = match auth::normalize_email(&email) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                        continue;
+                    }
+                };
+                let norm_user = match auth::normalize_username(&username) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                        continue;
+                    }
+                };
+                if let Err(e) = auth::validate_password(&password) {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                    continue;
+                }
+                let pw_hash = auth::hash_password(&password);
+                match state.db.create_or_update_unverified_account(
+                    &norm_email,
+                    &norm_user,
+                    &pw_hash,
+                    accent_color,
+                ) {
+                    Ok(acc) => {
+                        match send_verification_code_email(&state, &acc.email, &acc.username, "verify", false).await {
+                            Ok(msg_txt) => {
+                                let _ = write_json_frame(
+                                    &mut send,
+                                    &ServerMsg::AuthChallenge {
+                                        email: acc.email,
+                                        message: msg_txt,
+                                    },
+                                )
+                                .await;
+                            }
+                            Err(err_txt) => {
+                                let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: err_txt }).await;
+                            }
+                        }
+                    }
+                    Err(err_txt) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: err_txt }).await;
+                    }
+                }
+            }
+            ClientMsg::AuthResendCode {
+                invite_token,
+                email,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid invite token.".into() }).await;
+                    continue;
+                }
+                let norm_email = match auth::normalize_email(&email) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                        continue;
+                    }
+                };
+                let Some(acc) = state.db.find_account_by_email(&norm_email) else {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "No account found for that email.".into() }).await;
+                    continue;
+                };
+                if acc.verified {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "This account is already verified. Please Sign In.".into() }).await;
+                    continue;
+                }
+                match send_verification_code_email(&state, &acc.email, &acc.username, "verify", false).await {
+                    Ok(msg_txt) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthChallenge { email: acc.email, message: msg_txt }).await;
+                    }
+                    Err(err_txt) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: err_txt }).await;
+                    }
+                }
+            }
+            ClientMsg::AuthVerify {
+                invite_token,
+                email,
+                code,
+                pubkey,
+                hw_caps,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid invite token.".into() }).await;
+                    continue;
+                }
+                let norm_email = match auth::normalize_email(&email) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                        continue;
+                    }
+                };
+                let Some(acc) = state.db.find_account_by_email(&norm_email) else {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Account not found. Please register again.".into() }).await;
+                    continue;
+                };
+                if let Err(e) = state.db.verify_and_consume_code(&acc.email, "verify", &code) {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                    continue;
+                }
+                let _ = state.db.mark_account_verified(acc.id);
+                let session_token = auth::generate_session_token();
+                let _ = state.db.create_session(acc.id, &session_token);
+                break AuthedJoin {
+                    account_id: Some(acc.id),
+                    display_name: acc.username.clone(),
+                    pubkey,
+                    hw_caps,
+                    accent_color: acc.accent_color,
+                    auth_success: Some((session_token, acc.email, acc.username)),
+                };
+            }
+            ClientMsg::AuthLogin {
+                invite_token,
+                email,
+                password,
+                pubkey,
+                hw_caps,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid invite link / server token.".into() }).await;
+                    continue;
+                }
+                let norm_email = match auth::normalize_email(&email) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                        continue;
+                    }
+                };
+                let Some(acc) = state.db.find_account_by_email(&norm_email) else {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid email or password.".into() }).await;
+                    continue;
+                };
+                if !auth::verify_password(&password, &acc.password_hash) {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid email or password.".into() }).await;
+                    continue;
+                }
+                if !acc.verified {
+                    match send_verification_code_email(&state, &acc.email, &acc.username, "verify", false).await {
+                        Ok(msg_txt) => {
+                            let _ = write_json_frame(&mut send, &ServerMsg::AuthChallenge { email: acc.email, message: msg_txt }).await;
+                        }
+                        Err(err_txt) => {
+                            let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: err_txt }).await;
+                        }
+                    }
+                    continue;
+                }
+                state.db.touch_account_last_seen(acc.id);
+                let session_token = auth::generate_session_token();
+                let _ = state.db.create_session(acc.id, &session_token);
+                break AuthedJoin {
+                    account_id: Some(acc.id),
+                    display_name: acc.username.clone(),
+                    pubkey,
+                    hw_caps,
+                    accent_color: acc.accent_color,
+                    auth_success: Some((session_token, acc.email, acc.username)),
+                };
+            }
+            ClientMsg::AuthSession {
+                invite_token,
+                session_token,
+                pubkey,
+                hw_caps,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid invite link / server token.".into() }).await;
+                    continue;
+                }
+                let Some(acc) = state.db.resolve_session(session_token.trim()) else {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Session expired. Please Sign In with your email & password.".into() }).await;
+                    continue;
+                };
+                state.db.touch_account_last_seen(acc.id);
+                break AuthedJoin {
+                    account_id: Some(acc.id),
+                    display_name: acc.username.clone(),
+                    pubkey,
+                    hw_caps,
+                    accent_color: acc.accent_color,
+                    auth_success: Some((session_token, acc.email, acc.username)),
+                };
+            }
+            ClientMsg::AuthRequestReset {
+                invite_token,
+                email,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid invite token.".into() }).await;
+                    continue;
+                }
+                let norm_email = match auth::normalize_email(&email) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                        continue;
+                    }
+                };
+                if let Some(acc) = state.db.find_account_by_email(&norm_email) {
+                    match send_verification_code_email(&state, &acc.email, &acc.username, "reset", true).await {
+                        Ok(msg_txt) => {
+                            let _ = write_json_frame(&mut send, &ServerMsg::AuthResetSent { email: acc.email, message: msg_txt }).await;
+                        }
+                        Err(err_txt) => {
+                            let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: err_txt }).await;
+                        }
+                    }
+                } else {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "No account registered with that email.".into() }).await;
+                }
+            }
+            ClientMsg::AuthConfirmReset {
+                invite_token,
+                email,
+                code,
+                new_password,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: "Invalid invite token.".into() }).await;
+                    continue;
+                }
+                let norm_email = match auth::normalize_email(&email) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                        continue;
+                    }
+                };
+                if let Err(e) = auth::validate_password(&new_password) {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                    continue;
+                }
+                if let Err(e) = state.db.verify_and_consume_code(&norm_email, "reset", &code) {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e.into() }).await;
+                    continue;
+                }
+                let pw_hash = auth::hash_password(&new_password);
+                if let Err(e) = state.db.update_account_password(&norm_email, &pw_hash) {
+                    let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: format!("Password update failed: {e}") }).await;
+                    continue;
+                }
+                if let Some(acc) = state.db.find_account_by_email(&norm_email) {
+                    state.db.delete_sessions_for_account(acc.id);
+                }
+                let _ = write_json_frame(
+                    &mut send,
+                    &ServerMsg::AuthError {
+                        message: "Password updated! You can now Sign In with your new password.".into(),
+                    },
+                )
+                .await;
+            }
+            ClientMsg::AuthLogout { session_token } => {
+                state.db.delete_session(&session_token);
+                return;
+            }
+            _ => {
+                let _ = write_json_frame(
+                    &mut send,
+                    &ServerMsg::AuthError {
+                        message: "Please sign in first.".into(),
+                    },
+                )
+                .await;
+            }
         }
     };
-
-    let (username, invite_token, pubkey, hw_caps, accent_color) = match hello {
-        ClientMsg::Hello {
-            username,
-            invite_token,
-            pubkey,
-            hw_caps,
-            accent_color,
-        } => (username, invite_token, pubkey, hw_caps, accent_color),
-        _ => {
-            let _ = write_json_frame(
-                &mut send,
-                &ServerMsg::Error {
-                    message: "expected Hello handshake".into(),
-                },
-            )
-            .await;
-            return;
-        }
-    };
-
-    if invite_token.trim() != state.invite_token {
-        let _ = write_json_frame(
-            &mut send,
-            &ServerMsg::Error {
-                message: "invalid invite token".into(),
-            },
-        )
-        .await;
-        warn!("rejected invalid invite token from {remote}");
-        return;
-    }
 
     let user_id = state.alloc_user_id();
-    let clean_name = username.trim();
-    let display_name = if clean_name.is_empty() {
-        format!("KillaUser-{user_id}")
-    } else {
-        clean_name.chars().take(32).collect()
-    };
+    let display_name = joined.display_name;
+    let account_id = joined.account_id;
+
+    // Enforce single active connection per verified account (fixes duplicate online user bug!).
+    if let Some(acc_id) = account_id {
+        state.evict_existing_account_sessions(acc_id, Some(user_id));
+    }
 
     let user_info = UserInfo {
         id: user_id,
         name: display_name.clone(),
-        pubkey,
+        pubkey: joined.pubkey,
         voice_channel: None,
         muted: false,
         deafened: false,
         speaking: false,
         audio_config: AudioSenderConfig::default(),
         streaming: None,
-        hw_caps,
-        accent_color,
+        hw_caps: joined.hw_caps,
+        accent_color: joined.accent_color,
         network: NetworkConfig::default(),
         presence: PresenceStatus::Online,
         custom_status: String::new(),
@@ -115,6 +466,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ServerMsg>(256);
     let peer = Arc::new(PeerState {
         id: user_id,
+        account_id,
         info: RwLock::new(user_info.clone()),
         conn: conn.clone(),
         ctrl_tx,
@@ -124,12 +476,27 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     });
 
     state.peers.insert(user_id, peer.clone());
-    // User is now connected: remove from offline members list if present.
-    let was_offline = state
-        .offline_members
-        .remove(&display_name.to_ascii_lowercase())
-        .is_some();
-    info!("peer #{user_id} '{display_name}' joined from {remote}");
+    if !state.require_auth {
+        state.offline_members.remove(&display_name.to_ascii_lowercase());
+    }
+    info!("peer #{user_id} '{display_name}' (acc={account_id:?}) joined from {remote}");
+
+    if let Some((session_token, email, username)) = joined.auth_success {
+        if let Err(e) = write_json_frame(
+            &mut send,
+            &ServerMsg::AuthSuccess {
+                session_token,
+                email,
+                username,
+            },
+        )
+        .await
+        {
+            warn!("failed sending AuthSuccess to #{user_id}: {e}");
+            state.peers.remove(&user_id);
+            return;
+        }
+    }
 
     let channels = state.db.list_channels().unwrap_or_default();
     let soundboard = state.db.list_soundboard_clips().unwrap_or_default();
@@ -152,9 +519,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     }
 
     state.broadcast_ctrl(ServerMsg::UserJoined(user_info), Some(user_id));
-    if was_offline {
-        state.broadcast_ctrl(ServerMsg::OfflineMembersUpdated(offline_snapshot), None);
-    }
+    state.broadcast_ctrl(ServerMsg::OfflineMembersUpdated(offline_snapshot), None);
 
     // Task 1: reliable control writer (tracks control egress bytes toward monthly quota).
     let w_state = state.clone();
@@ -214,20 +579,23 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     blob_task.abort();
     let last_accent = peer.info.read().accent_color;
     state.peers.remove(&user_id);
-    // Mark user offline when connection drops or app closes (unless another session with the same name is still online).
-    let still_online = state
-        .peers
-        .iter()
-        .any(|p| p.value().info.read().name.eq_ignore_ascii_case(&display_name));
-    if !still_online {
-        state.offline_members.insert(
-            display_name.to_ascii_lowercase(),
-            OfflineMember {
-                name: display_name.clone(),
-                accent_color: last_accent,
-                last_seen_unix_ms: Utc::now().timestamp_millis(),
-            },
-        );
+    if let Some(acc_id) = account_id {
+        state.db.touch_account_last_seen(acc_id);
+    } else if !state.require_auth {
+        let still_online = state
+            .peers
+            .iter()
+            .any(|p| p.value().info.read().name.eq_ignore_ascii_case(&display_name));
+        if !still_online {
+            state.offline_members.insert(
+                display_name.to_ascii_lowercase(),
+                OfflineMember {
+                    name: display_name.clone(),
+                    accent_color: last_accent,
+                    last_seen_unix_ms: Utc::now().timestamp_millis(),
+                },
+            );
+        }
     }
     state.broadcast_ctrl(ServerMsg::UserLeft { user_id }, None);
     state.broadcast_ctrl(
@@ -477,6 +845,9 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
         }
         ClientMsg::UpdateProfile { accent_color } => {
+            if let Some(acc_id) = peer.account_id {
+                state.db.update_account_accent(acc_id, accent_color);
+            }
             let updated = {
                 let mut info = peer.info.write();
                 info.accent_color = accent_color;
@@ -484,8 +855,18 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             };
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
         }
-        // Legacy P2P messages from pre-v0.4.0 clients: harmlessly ignored during auto-update.
-        ClientMsg::AnnounceP2p { .. }
+        ClientMsg::AuthLogout { session_token } => {
+            state.db.delete_session(&session_token);
+        }
+        // Auth handshake & legacy P2P messages ignored once inside room.
+        ClientMsg::AuthRegister { .. }
+        | ClientMsg::AuthVerify { .. }
+        | ClientMsg::AuthResendCode { .. }
+        | ClientMsg::AuthLogin { .. }
+        | ClientMsg::AuthSession { .. }
+        | ClientMsg::AuthRequestReset { .. }
+        | ClientMsg::AuthConfirmReset { .. }
+        | ClientMsg::AnnounceP2p { .. }
         | ClientMsg::ReportP2pLinks { .. }
         | ClientMsg::RequestPunch { .. } => {}
     }

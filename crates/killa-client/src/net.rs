@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use killa_protocol::{
-    sha256_bytes, BlobStreamReq, BlobStreamResp, ClientMsg, HardwareCapabilities, InviteLink,
-    RoomCipher, ServerMsg, QUIC_ALPN,
+    sha256_bytes, BlobStreamReq, BlobStreamResp, ClientMsg, InviteLink, RoomCipher, ServerMsg,
+    QUIC_ALPN,
 };
 use quinn::{congestion, ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -183,10 +183,7 @@ pub fn build_pinned_client_config(cert_pin: [u8; 32]) -> Result<ClientConfig> {
 pub fn spawn_client(
     rt: &tokio::runtime::Handle,
     invite: InviteLink,
-    username: String,
-    pubkey: [u8; 32],
-    hw_caps: HardwareCapabilities,
-    accent_color: [u8; 3],
+    initial_msg: ClientMsg,
     in_dgram_tx: Sender<Bytes>,
 ) -> NetHandle {
     let (cmd_tx, cmd_rx) = unbounded::<NetCommand>();
@@ -250,15 +247,8 @@ pub fn spawn_client(
             }
         };
 
-        let hello = ClientMsg::Hello {
-            username,
-            invite_token: invite.token.clone(),
-            pubkey,
-            hw_caps,
-            accent_color,
-        };
-        if let Err(e) = write_json_frame(&mut send, &hello).await {
-            let _ = ev_tx.send(NetEvent::Disconnected(format!("Hello send failed: {e}")));
+        if let Err(e) = write_json_frame(&mut send, &initial_msg).await {
+            let _ = ev_tx.send(NetEvent::Disconnected(format!("Handshake send failed: {e}")));
             return;
         }
         let _ = ev_tx.send(NetEvent::Connected);

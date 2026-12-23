@@ -295,6 +295,58 @@ pub enum ClientMsg {
     UpdateProfile {
         accent_color: [u8; 3],
     },
+    /// Create a new email+password account (server sends a 6-digit verification code via SMTP).
+    AuthRegister {
+        invite_token: String,
+        email: String,
+        username: String,
+        password: String,
+        accent_color: [u8; 3],
+    },
+    /// Verify a 6-digit email code and sign into the server immediately.
+    AuthVerify {
+        invite_token: String,
+        email: String,
+        code: String,
+        pubkey: [u8; 32],
+        hw_caps: HardwareCapabilities,
+    },
+    /// Resend a fresh 6-digit verification code to an unverified email.
+    AuthResendCode {
+        invite_token: String,
+        email: String,
+    },
+    /// Sign in with verified email + password.
+    AuthLogin {
+        invite_token: String,
+        email: String,
+        password: String,
+        pubkey: [u8; 32],
+        hw_caps: HardwareCapabilities,
+    },
+    /// Resume an existing signed-in session using a saved bearer token.
+    AuthSession {
+        invite_token: String,
+        session_token: String,
+        pubkey: [u8; 32],
+        hw_caps: HardwareCapabilities,
+    },
+    /// Request a 6-digit password reset code via email.
+    AuthRequestReset {
+        invite_token: String,
+        email: String,
+    },
+    /// Confirm a password reset with the 6-digit code and set a new password.
+    AuthConfirmReset {
+        invite_token: String,
+        email: String,
+        code: String,
+        new_password: String,
+    },
+    /// Revoke a saved session token on sign out.
+    AuthLogout {
+        session_token: String,
+    },
 }
 
 /// Control messages sent from Server -> Client.
@@ -382,6 +434,26 @@ pub enum ServerMsg {
     },
     /// Updated list of offline / disconnected server members.
     OfflineMembersUpdated(Vec<OfflineMember>),
+    /// Server sent a 6-digit verification code; client should prompt the user to enter it.
+    AuthChallenge {
+        email: String,
+        message: String,
+    },
+    /// Server sent a 6-digit password reset code.
+    AuthResetSent {
+        email: String,
+        message: String,
+    },
+    /// Authentication succeeded; client should persist `session_token` for auto-login.
+    AuthSuccess {
+        session_token: String,
+        email: String,
+        username: String,
+    },
+    /// Authentication or verification failed with a user-facing error.
+    AuthError {
+        message: String,
+    },
 }
 
 /// Binary stream header sent on dedicated file upload/download QUIC streams.

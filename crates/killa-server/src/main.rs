@@ -42,6 +42,10 @@ struct Args {
     /// Optional GitHub `owner/repo` advertised to clients for GitHub Releases auto-updates.
     #[arg(long, default_value = "")]
     update_repo: String,
+
+    /// Allow unauthenticated guest Hello logins (only for local testing; disabled on VPS).
+    #[arg(long, default_value_t = false)]
+    allow_guest: bool,
 }
 
 #[tokio::main]
@@ -65,6 +69,7 @@ async fn main() -> Result<()> {
         max_upload_mb: args.max_upload_mb,
         egress_quota_gb: args.egress_quota_gb,
         update_repo: args.update_repo.clone(),
+        require_auth: !args.allow_guest,
     })
     .await?;
 

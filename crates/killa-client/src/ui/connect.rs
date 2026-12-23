@@ -1,7 +1,7 @@
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use killa_protocol::ThemePreset;
 
-use crate::app::KillaApp;
+use crate::app::{AuthScreenMode, KillaApp};
 use crate::theme::{
     card_shadow, draw_killa_logo, draw_update_banner, paint_ambient_backdrop, pill_badge,
     pill_badge_bordered, preset_short_label, segmented_button, segmented_pill_frame,
@@ -234,92 +234,463 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                 });
                             }
 
-                            let mut submit_connect = false;
+                            ui.add_space(16.0);
 
-                            ui.add_space(20.0);
-                            ui.label(
-                                RichText::new("DISPLAY NAME")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(pal.text_dim),
-                            );
-                            ui.add_space(2.0);
-                            egui::Frame::new()
-                                .fill(pal.bg)
-                                .stroke(Stroke::new(1.0, pal.border))
-                                .corner_radius(CornerRadius::same(9))
-                                .inner_margin(Margin::symmetric(10, 7))
-                                .show(ui, |ui| {
-                                    let name_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut app.username)
-                                            .frame(egui::Frame::NONE)
-                                            .desired_width(card_inner_w - 22.0)
-                                            .hint_text("e.g. Matei"),
-                                    );
-                                    if name_resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                        && !app.invite_input.trim().is_empty()
-                                    {
-                                        submit_connect = true;
-                                    }
-                                });
-
-                            ui.add_space(12.0);
-                            ui.label(
-                                RichText::new("INVITE LINK")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(pal.text_dim),
-                            );
-                            ui.add_space(2.0);
-                            let inv_frame_w = (card_inner_w - 76.0).max(150.0);
-                            let mut inv_enter = false;
-                            ui.horizontal(|ui| {
+                            // Quick 1-click saved session banner if the user is already signed in
+                            if !app.auth_session_token.is_empty()
+                                && matches!(app.auth_mode, AuthScreenMode::SignIn)
+                            {
                                 egui::Frame::new()
-                                    .fill(pal.bg)
-                                    .stroke(Stroke::new(1.0, pal.border))
-                                    .corner_radius(CornerRadius::same(9))
-                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .fill(pal.accent_soft)
+                                    .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
-                                        let inv_resp = ui.add(
-                                            egui::TextEdit::singleline(&mut app.invite_input)
-                                                .frame(egui::Frame::NONE)
-                                                .desired_width(inv_frame_w - 22.0)
-                                                .hint_text("killa://host:port/token#pin"),
+                                        ui.set_width(card_inner_w - 24.0);
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("Welcome back, {}", app.username))
+                                                        .size(13.0)
+                                                        .strong()
+                                                        .color(pal.text),
+                                                );
+                                                if !app.auth_email.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(&app.auth_email)
+                                                            .size(10.5)
+                                                            .color(pal.text_dim),
+                                                    );
+                                                }
+                                            });
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let go = egui::Button::new(
+                                                        RichText::new(if app.auth_busy {
+                                                            "Connecting..."
+                                                        } else {
+                                                            "Continue ->"
+                                                        })
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(if pal.is_light {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            pal.bg
+                                                        }),
+                                                    )
+                                                    .fill(pal.accent)
+                                                    .corner_radius(CornerRadius::same(8));
+                                                    if ui.add_enabled(!app.auth_busy, go).clicked() {
+                                                        app.auth_resume_session();
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(12.0);
+                            }
+
+                            // Mode selector pills (Sign In / Create Account / Reset)
+                            if !matches!(
+                                app.auth_mode,
+                                AuthScreenMode::VerifyCode | AuthScreenMode::ConfirmReset
+                            ) {
+                                ui.horizontal(|ui| {
+                                    segmented_pill_frame(&pal).show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 2.0;
+                                            for (m, lbl) in [
+                                                (AuthScreenMode::SignIn, "Sign In"),
+                                                (AuthScreenMode::Register, "Create Account"),
+                                                (AuthScreenMode::ForgotPassword, "Reset Password"),
+                                            ] {
+                                                if segmented_button(
+                                                    ui,
+                                                    lbl,
+                                                    app.auth_mode == m,
+                                                    &pal,
+                                                )
+                                                .clicked()
+                                                {
+                                                    app.auth_mode = m;
+                                                    app.status_error = None;
+                                                    app.auth_info_msg = None;
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                                ui.add_space(14.0);
+                            }
+
+                            let mut submit_action = false;
+
+                            match app.auth_mode {
+                                AuthScreenMode::SignIn => {
+                                    ui.label(
+                                        RichText::new("EMAIL")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(pal.text_dim),
+                                    );
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut app.auth_email)
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_width(card_inner_w - 22.0)
+                                                    .hint_text("you@gmail.com"),
+                                            );
+                                        });
+
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("PASSWORD")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(pal.text_dim),
                                         );
-                                        if inv_resp.lost_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                        {
-                                            inv_enter = true;
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .small_button(if app.show_password {
+                                                    "Hide"
+                                                } else {
+                                                    "Show"
+                                                })
+                                                .clicked()
+                                            {
+                                                app.show_password = !app.show_password;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(&mut app.auth_password)
+                                                    .password(!app.show_password)
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_width(card_inner_w - 22.0)
+                                                    .hint_text("Enter your password"),
+                                            );
+                                            if r.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                submit_action = true;
+                                            }
+                                        });
+                                }
+                                AuthScreenMode::Register => {
+                                    ui.label(
+                                        RichText::new("EMAIL")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(pal.text_dim),
+                                    );
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut app.auth_email)
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_width(card_inner_w - 22.0)
+                                                    .hint_text("you@gmail.com"),
+                                            );
+                                        });
+
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("USERNAME")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(pal.text_dim),
+                                    );
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut app.username)
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_width(card_inner_w - 22.0)
+                                                    .hint_text("Unique username (e.g. Matei)"),
+                                            );
+                                        });
+
+                                    ui.add_space(10.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("PASSWORD (MIN 6 CHARS)")
+                                                .size(10.0)
+                                                .strong()
+                                                .color(pal.text_dim),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .small_button(if app.show_password {
+                                                    "Hide"
+                                                } else {
+                                                    "Show"
+                                                })
+                                                .clicked()
+                                            {
+                                                app.show_password = !app.show_password;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(&mut app.auth_password)
+                                                    .password(!app.show_password)
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_width(card_inner_w - 22.0)
+                                                    .hint_text("Create a strong password"),
+                                            );
+                                            if r.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                submit_action = true;
+                                            }
+                                        });
+                                }
+                                AuthScreenMode::VerifyCode => {
+                                    ui.label(
+                                        RichText::new("VERIFY YOUR EMAIL")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Enter the 6-digit code sent to {}",
+                                            app.auth_email
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text_dim),
+                                    );
+                                    ui.add_space(10.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.2, pal.accent))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(12, 9))
+                                        .show(ui, |ui| {
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(&mut app.auth_code)
+                                                    .frame(egui::Frame::NONE)
+                                                    .font(egui::FontId::monospace(20.0))
+                                                    .desired_width(card_inner_w - 26.0)
+                                                    .hint_text("000000"),
+                                            );
+                                            if r.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                submit_action = true;
+                                            }
+                                        });
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("↻ Resend Code").clicked() {
+                                            app.auth_resend_code();
+                                        }
+                                        if ui.small_button("<- Back").clicked() {
+                                            app.auth_mode = AuthScreenMode::SignIn;
+                                            app.status_error = None;
+                                            app.auth_info_msg = None;
                                         }
                                     });
-                                let paste_btn = egui::Button::new(
-                                    RichText::new("Paste")
-                                        .size(11.5)
-                                        .strong()
-                                        .color(pal.text),
-                                )
-                                .fill(pal.card)
-                                .stroke(Stroke::new(1.0, pal.border))
-                                .corner_radius(CornerRadius::same(9))
-                                .min_size(Vec2::new(68.0, 32.0));
-                                if ui.add(paste_btn).clicked() {
-                                    match arboard::Clipboard::new()
-                                        .and_then(|mut cb| cb.get_text())
-                                    {
-                                        Ok(txt) => {
-                                            app.invite_input = txt.trim().to_string();
-                                            app.status_error = None;
-                                        }
-                                        Err(e) => {
-                                            app.status_error =
-                                                Some(format!("Clipboard read failed: {e}"));
-                                        }
+                                }
+                                AuthScreenMode::ForgotPassword => {
+                                    ui.label(
+                                        RichText::new("ACCOUNT EMAIL")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(pal.text_dim),
+                                    );
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(&mut app.auth_email)
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_width(card_inner_w - 22.0)
+                                                    .hint_text("you@gmail.com"),
+                                            );
+                                            if r.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                submit_action = true;
+                                            }
+                                        });
+                                }
+                                AuthScreenMode::ConfirmReset => {
+                                    ui.label(
+                                        RichText::new("6-DIGIT RESET CODE")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.accent))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut app.auth_code)
+                                                    .frame(egui::Frame::NONE)
+                                                    .font(egui::FontId::monospace(16.0))
+                                                    .desired_width(card_inner_w - 22.0)
+                                                    .hint_text("000000"),
+                                            );
+                                        });
+                                    ui.add_space(10.0);
+                                    ui.label(
+                                        RichText::new("NEW PASSWORD")
+                                            .size(10.0)
+                                            .strong()
+                                            .color(pal.text_dim),
+                                    );
+                                    ui.add_space(2.0);
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            let r = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut app.auth_new_password,
+                                                )
+                                                .password(!app.show_password)
+                                                .frame(egui::Frame::NONE)
+                                                .desired_width(card_inner_w - 22.0)
+                                                .hint_text("Enter new password"),
+                                            );
+                                            if r.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                            {
+                                                submit_action = true;
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                    if ui.small_button("<- Back to Sign In").clicked() {
+                                        app.auth_mode = AuthScreenMode::SignIn;
+                                        app.status_error = None;
                                     }
                                 }
+                            }
+
+                            // Collapsible Server Invite Link (pre-filled with live Killa Kiwi HQ!)
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("SERVER: Killa Kiwi HQ (92.5.113.142)")
+                                        .size(10.0)
+                                        .color(pal.text_dim),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(if app.show_invite_editor {
+                                            "Hide Invite"
+                                        } else {
+                                            "Change Server"
+                                        })
+                                        .clicked()
+                                    {
+                                        app.show_invite_editor = !app.show_invite_editor;
+                                    }
+                                });
                             });
-                            if inv_enter {
-                                submit_connect = true;
+                            if app.show_invite_editor {
+                                ui.add_space(4.0);
+                                let inv_frame_w = (card_inner_w - 76.0).max(150.0);
+                                ui.horizontal(|ui| {
+                                    egui::Frame::new()
+                                        .fill(pal.bg)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(9))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut app.invite_input)
+                                                    .frame(egui::Frame::NONE)
+                                                    .desired_width(inv_frame_w - 22.0)
+                                                    .hint_text("killa://host:port/token#pin"),
+                                            );
+                                        });
+                                    let paste_btn = egui::Button::new(
+                                        RichText::new("Paste")
+                                            .size(11.5)
+                                            .strong()
+                                            .color(pal.text),
+                                    )
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(Vec2::new(68.0, 32.0));
+                                    if ui.add(paste_btn).clicked() {
+                                        match arboard::Clipboard::new()
+                                            .and_then(|mut cb| cb.get_text())
+                                        {
+                                            Ok(txt) => {
+                                                app.invite_input = txt.trim().to_string();
+                                                app.status_error = None;
+                                            }
+                                            Err(e) => {
+                                                app.status_error =
+                                                    Some(format!("Clipboard read failed: {e}"));
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+
+                            if let Some(info) = &app.auth_info_msg {
+                                ui.add_space(8.0);
+                                egui::Frame::new()
+                                    .fill(pal.accent_soft)
+                                    .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.5)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(info).color(pal.accent).size(11.5),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
                             }
 
                             if let Some(err) = &app.status_error {
@@ -339,9 +710,20 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                     });
                             }
 
-                            ui.add_space(16.0);
+                            ui.add_space(14.0);
+                            let primary_lbl = if app.auth_busy {
+                                "CONNECTING..."
+                            } else {
+                                match app.auth_mode {
+                                    AuthScreenMode::SignIn => "SIGN IN",
+                                    AuthScreenMode::Register => "CREATE ACCOUNT & SEND CODE",
+                                    AuthScreenMode::VerifyCode => "VERIFY CODE & SIGN IN",
+                                    AuthScreenMode::ForgotPassword => "SEND 6-DIGIT RESET CODE",
+                                    AuthScreenMode::ConfirmReset => "UPDATE PASSWORD",
+                                }
+                            };
                             let connect_btn = egui::Button::new(
-                                RichText::new("CONNECT TO SERVER")
+                                RichText::new(primary_lbl)
                                     .size(13.5)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -350,8 +732,17 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             .stroke(Stroke::NONE)
                             .corner_radius(CornerRadius::same(10))
                             .min_size(Vec2::new(card_inner_w, 42.0));
-                            if ui.add(connect_btn).clicked() || submit_connect {
-                                app.connect_from_input();
+                            if (ui.add_enabled(!app.auth_busy, connect_btn).clicked()
+                                || submit_action)
+                                && !app.auth_busy
+                            {
+                                match app.auth_mode {
+                                    AuthScreenMode::SignIn => app.auth_sign_in(),
+                                    AuthScreenMode::Register => app.auth_register(),
+                                    AuthScreenMode::VerifyCode => app.auth_verify_code(),
+                                    AuthScreenMode::ForgotPassword => app.auth_request_reset(),
+                                    AuthScreenMode::ConfirmReset => app.auth_confirm_reset(),
+                                }
                             }
 
                             ui.add_space(10.0);

@@ -24,6 +24,19 @@ use crate::theme::{
 use crate::ui::settings::SettingsTab;
 use crate::updater::{UpdateState, UpdaterHandle, DEFAULT_UPDATE_REPO};
 
+const DEFAULT_VPS_INVITE: &str =
+    "killa://92.5.113.142:7777/killa-4a9178d33b96947bf0ce9f0e#0pWglIeiBR2EWvMlWji9BzRFylYrMhLbXiZSbhUSINs";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthScreenMode {
+    #[default]
+    SignIn,
+    Register,
+    VerifyCode,
+    ForgotPassword,
+    ConfirmReset,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct ClientPrefs {
     username: String,
@@ -51,6 +64,10 @@ struct ClientPrefs {
     clip_audio_source: ClipAudioSource,
     #[serde(default)]
     hotkeys: HotkeyConfig,
+    #[serde(default)]
+    auth_email: String,
+    #[serde(default)]
+    auth_session_token: String,
 }
 
 fn default_master_output_volume() -> f32 {
@@ -109,9 +126,19 @@ pub struct KillaApp {
     pub active_tab: AppTab,
     pub settings_tab: SettingsTab,
 
-    // Connection state
+    // Connection & Account Auth state
     pub username: String,
     pub invite_input: String,
+    pub auth_mode: AuthScreenMode,
+    pub auth_email: String,
+    pub auth_password: String,
+    pub auth_code: String,
+    pub auth_new_password: String,
+    pub auth_session_token: String,
+    pub auth_info_msg: Option<String>,
+    pub auth_busy: bool,
+    pub show_password: bool,
+    pub show_invite_editor: bool,
     pub status_error: Option<String>,
     pub connected: bool,
     pub server_name: String,
@@ -296,6 +323,14 @@ impl KillaApp {
             .as_ref()
             .map(|p| p.hotkeys.clone())
             .unwrap_or_default();
+        let auth_email = saved
+            .as_ref()
+            .map(|p| p.auth_email.clone())
+            .unwrap_or_default();
+        let auth_session_token = saved
+            .as_ref()
+            .map(|p| p.auth_session_token.clone())
+            .unwrap_or_default();
         let my_accent = ui_custom.avatar_rgb;
 
         install_system_fallback_fonts(&cc.egui_ctx);
@@ -319,7 +354,8 @@ impl KillaApp {
             .unwrap_or_else(|| "KillaPlayer".into());
         let initial_invite = auto_invite
             .or_else(|| saved.as_ref().map(|p| p.invite_input.clone()))
-            .unwrap_or_default();
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_VPS_INVITE.to_string());
         if !update_repo.trim().is_empty()
             && !smoke_test
             && screenshot_path.is_none()
@@ -337,6 +373,16 @@ impl KillaApp {
             settings_tab: SettingsTab::AudioSender,
             username: initial_username,
             invite_input: initial_invite,
+            auth_mode: AuthScreenMode::SignIn,
+            auth_email,
+            auth_password: String::new(),
+            auth_code: String::new(),
+            auth_new_password: String::new(),
+            auth_session_token,
+            auth_info_msg: None,
+            auth_busy: false,
+            show_password: false,
+            show_invite_editor: false,
             status_error: None,
             connected: false,
             server_name: "Killa Kiwi HQ".into(),
@@ -614,6 +660,8 @@ impl KillaApp {
             master_output_volume: self.master_output_volume,
             clip_audio_source: self.clip_audio_source,
             hotkeys: self.hotkeys.clone(),
+            auth_email: self.auth_email.clone(),
+            auth_session_token: self.auth_session_token.clone(),
         };
         if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
             let _ = std::fs::write(path, json);
@@ -715,33 +763,178 @@ impl KillaApp {
         }
     }
 
-    pub fn connect_from_input(&mut self) {
+    fn parse_active_invite(&mut self) -> Option<InviteLink> {
         let trimmed = self.invite_input.trim().to_string();
-        self.invite_input = trimmed.clone();
-        match InviteLink::parse(&trimmed) {
-            Ok(invite) => {
-                self.status_error = None;
-                self.save_prefs();
-                self.room_cipher = Some(derive_bootstrap_room_cipher(&invite));
-                let handle = spawn_client(
-                    self.rt.handle(),
-                    invite.clone(),
-                    self.username.clone(),
-                    self.identity_keys.public_bytes(),
-                    self.media.hw_caps.clone(),
-                    self.my_accent,
-                    self.media.incoming_dgram_sender(),
-                );
-                self.media.set_dgram_sender(handle.dgram_tx.clone());
-                self.sync_media_runtime();
-                self.active_invite = Some(invite);
-                self.net = Some(handle);
-                self.push_toast("Connecting via QUIC SFU...");
-            }
+        let use_url = if trimmed.is_empty() {
+            DEFAULT_VPS_INVITE.to_string()
+        } else {
+            trimmed
+        };
+        self.invite_input = use_url.clone();
+        match InviteLink::parse(&use_url) {
+            Ok(inv) => Some(inv),
             Err(e) => {
                 self.status_error = Some(format!("Invalid invite link: {e}"));
+                None
             }
         }
+    }
+
+    fn send_or_spawn_auth(&mut self, invite: InviteLink, msg: ClientMsg, toast: &str) {
+        self.status_error = None;
+        self.auth_busy = true;
+        self.save_prefs();
+        self.room_cipher = Some(derive_bootstrap_room_cipher(&invite));
+
+        let reuse = self
+            .active_invite
+            .as_ref()
+            .is_some_and(|cur| cur.host == invite.host && cur.port == invite.port && cur.token == invite.token);
+        if reuse {
+            if let Some(net) = &self.net {
+                net.send_ctrl(msg);
+                self.push_toast(toast);
+                return;
+            }
+        }
+
+        if let Some(old) = self.net.take() {
+            let _ = old.cmd_tx.send(NetCommand::Disconnect);
+        }
+        let handle = spawn_client(
+            self.rt.handle(),
+            invite.clone(),
+            msg,
+            self.media.incoming_dgram_sender(),
+        );
+        self.media.set_dgram_sender(handle.dgram_tx.clone());
+        self.sync_media_runtime();
+        self.active_invite = Some(invite);
+        self.net = Some(handle);
+        self.push_toast(toast);
+    }
+
+    pub fn connect_from_input(&mut self) {
+        // Used by automated CLI `--invite` or 1-click Local Test Server (guest Hello).
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let hello = ClientMsg::Hello {
+            username: self.username.clone(),
+            invite_token: invite.token.clone(),
+            pubkey: self.identity_keys.public_bytes(),
+            hw_caps: self.media.hw_caps.clone(),
+            accent_color: self.my_accent,
+        };
+        self.send_or_spawn_auth(invite, hello, "Connecting via QUIC SFU...");
+    }
+
+    pub fn auth_sign_in(&mut self) {
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let msg = ClientMsg::AuthLogin {
+            invite_token: invite.token.clone(),
+            email: self.auth_email.trim().to_string(),
+            password: self.auth_password.clone(),
+            pubkey: self.identity_keys.public_bytes(),
+            hw_caps: self.media.hw_caps.clone(),
+        };
+        self.send_or_spawn_auth(invite, msg, "Signing in...");
+    }
+
+    pub fn auth_resume_session(&mut self) {
+        if self.auth_session_token.trim().is_empty() {
+            return;
+        }
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let msg = ClientMsg::AuthSession {
+            invite_token: invite.token.clone(),
+            session_token: self.auth_session_token.clone(),
+            pubkey: self.identity_keys.public_bytes(),
+            hw_caps: self.media.hw_caps.clone(),
+        };
+        self.send_or_spawn_auth(invite, msg, "Signing in with saved session...");
+    }
+
+    pub fn auth_register(&mut self) {
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let msg = ClientMsg::AuthRegister {
+            invite_token: invite.token.clone(),
+            email: self.auth_email.trim().to_string(),
+            username: self.username.trim().to_string(),
+            password: self.auth_password.clone(),
+            accent_color: self.my_accent,
+        };
+        self.send_or_spawn_auth(invite, msg, "Creating account & sending 6-digit code...");
+    }
+
+    pub fn auth_verify_code(&mut self) {
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let msg = ClientMsg::AuthVerify {
+            invite_token: invite.token.clone(),
+            email: self.auth_email.trim().to_string(),
+            code: self.auth_code.trim().to_string(),
+            pubkey: self.identity_keys.public_bytes(),
+            hw_caps: self.media.hw_caps.clone(),
+        };
+        self.send_or_spawn_auth(invite, msg, "Verifying 6-digit code...");
+    }
+
+    pub fn auth_resend_code(&mut self) {
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let msg = ClientMsg::AuthResendCode {
+            invite_token: invite.token.clone(),
+            email: self.auth_email.trim().to_string(),
+        };
+        self.send_or_spawn_auth(invite, msg, "Resending verification code...");
+    }
+
+    pub fn auth_request_reset(&mut self) {
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let msg = ClientMsg::AuthRequestReset {
+            invite_token: invite.token.clone(),
+            email: self.auth_email.trim().to_string(),
+        };
+        self.send_or_spawn_auth(invite, msg, "Sending password reset code...");
+    }
+
+    pub fn auth_confirm_reset(&mut self) {
+        let Some(invite) = self.parse_active_invite() else {
+            return;
+        };
+        let msg = ClientMsg::AuthConfirmReset {
+            invite_token: invite.token.clone(),
+            email: self.auth_email.trim().to_string(),
+            code: self.auth_code.trim().to_string(),
+            new_password: self.auth_new_password.clone(),
+        };
+        self.send_or_spawn_auth(invite, msg, "Updating password...");
+    }
+
+    pub fn sign_out(&mut self) {
+        if !self.auth_session_token.is_empty() {
+            if let Some(net) = &self.net {
+                net.send_ctrl(ClientMsg::AuthLogout {
+                    session_token: self.auth_session_token.clone(),
+                });
+            }
+            self.auth_session_token.clear();
+            self.save_prefs();
+        }
+        self.disconnect();
+        self.auth_mode = AuthScreenMode::SignIn;
+        self.push_toast("Signed out.");
     }
 
     pub fn start_local_server_and_connect(&mut self) {
@@ -757,6 +950,7 @@ impl KillaApp {
             max_upload_mb: 100,
             egress_quota_gb: 10240,
             update_repo: String::new(),
+            require_auth: false,
         };
         match self.rt.block_on(killa_server::start_server(opts)) {
             Ok(running) => {
@@ -1032,11 +1226,10 @@ impl KillaApp {
 
         for ev in events {
             match ev {
-                NetEvent::Connected => {
-                    self.connected = true;
-                }
+                NetEvent::Connected => {}
                 NetEvent::Disconnected(reason) => {
                     self.connected = false;
+                    self.auth_busy = false;
                     self.status_error = Some(reason);
                     self.net = None;
                     self.sync_media_runtime();
@@ -1190,6 +1383,54 @@ impl KillaApp {
 
     fn handle_server_msg(&mut self, msg: ServerMsg) {
         match msg {
+            ServerMsg::AuthChallenge { email, message } => {
+                self.auth_email = email;
+                self.auth_mode = AuthScreenMode::VerifyCode;
+                self.auth_info_msg = Some(message);
+                self.status_error = None;
+                self.auth_busy = false;
+                self.auth_code.clear();
+            }
+            ServerMsg::AuthResetSent { email, message } => {
+                self.auth_email = email;
+                self.auth_mode = AuthScreenMode::ConfirmReset;
+                self.auth_info_msg = Some(message);
+                self.status_error = None;
+                self.auth_busy = false;
+                self.auth_code.clear();
+                self.auth_new_password.clear();
+            }
+            ServerMsg::AuthSuccess {
+                session_token,
+                email,
+                username,
+            } => {
+                self.auth_session_token = session_token;
+                self.auth_email = email;
+                self.username = username;
+                self.auth_password.clear();
+                self.auth_code.clear();
+                self.auth_new_password.clear();
+                self.auth_info_msg = None;
+                self.status_error = None;
+                self.save_prefs();
+            }
+            ServerMsg::AuthError { message } => {
+                self.auth_busy = false;
+                if message.starts_with("Password updated!") {
+                    self.auth_mode = AuthScreenMode::SignIn;
+                    self.auth_info_msg = Some(message);
+                    self.status_error = None;
+                    self.auth_code.clear();
+                    self.auth_new_password.clear();
+                } else {
+                    if message.contains("Session expired") {
+                        self.auth_session_token.clear();
+                        self.save_prefs();
+                    }
+                    self.status_error = Some(message);
+                }
+            }
             ServerMsg::Welcome {
                 user_id,
                 server_name,
@@ -1201,6 +1442,10 @@ impl KillaApp {
                 offline_members,
                 ..
             } => {
+                self.connected = true;
+                self.auth_busy = false;
+                self.status_error = None;
+                self.auth_info_msg = None;
                 self.my_user_id = Some(user_id);
                 self.server_name = server_name;
                 self.channels = channels;

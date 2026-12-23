@@ -149,6 +149,7 @@ async fn run_classic_sfu_bench() -> Result<()> {
         max_upload_mb: 10,
         egress_quota_gb: 10240,
         update_repo: String::new(),
+        require_auth: false,
     })
     .await?;
 

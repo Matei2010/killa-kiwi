@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,10 +26,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -120,25 +125,66 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun KillaKiwiAndroidApp() {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     val prefs = remember { ctx.getSharedPreferences("killa_kiwi_prefs", Context.MODE_PRIVATE) }
 
     var themeIdx by remember { mutableIntStateOf(prefs.getInt("theme_idx", 1).coerceIn(0, THEMES.lastIndex)) }
     val pal = THEMES[themeIdx]
 
-    var username by remember { mutableStateOf(prefs.getString("username", "KillaMobile") ?: "KillaMobile") }
+    var savedEmail by remember { mutableStateOf(prefs.getString("auth_email", "") ?: "") }
+    var savedUsername by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
+    var savedSessionToken by remember { mutableStateOf(prefs.getString("session_token", "") ?: "") }
     var inviteLink by remember { mutableStateOf(prefs.getString("invite", DEFAULT_INVITE) ?: DEFAULT_INVITE) }
+
     var snapshot by remember { mutableStateOf(KillaSnapshot()) }
     var activeChannelId by remember { mutableStateOf<Long?>(null) }
-    var selectedTab by remember { mutableIntStateOf(0) } // 0=Chat, 1=Channels, 2=Members, 3=Settings
+    var selectedTab by remember { mutableIntStateOf(0) }
     var selectedPresence by remember { mutableStateOf("online") }
     var customStatus by remember { mutableStateOf("On Android") }
+    var updateState by remember { mutableStateOf<AndroidUpdateState>(AndroidUpdateState.Idle) }
 
-    // Poll Rust QUIC state snapshot every 120ms.
+    fun triggerUpdateCheck() {
+        scope.launch {
+            updateState = AndroidUpdateState.Checking
+            updateState = checkAndroidUpdate()
+        }
+    }
+
+    fun triggerUpdateInstall(avail: AndroidUpdateState.Available) {
+        scope.launch {
+            updateState = AndroidUpdateState.Downloading(avail.version, 0f)
+            val res = downloadAndInstallApk(ctx, avail.apkUrl, avail.sizeBytes) { prog ->
+                updateState = AndroidUpdateState.Downloading(avail.version, prog)
+            }
+            if (res.isFailure) {
+                updateState = AndroidUpdateState.Error(res.exceptionOrNull()?.message ?: "Download failed")
+            } else {
+                updateState = AndroidUpdateState.Available(avail.version, avail.apkUrl, avail.sizeBytes)
+            }
+        }
+    }
+
+    // Auto-check GitHub Releases for Android APK updates on launch.
+    LaunchedEffect(Unit) {
+        triggerUpdateCheck()
+    }
+
+    // Poll Rust QUIC state snapshot every 120ms & persist fresh session tokens automatically.
     LaunchedEffect(Unit) {
         while (true) {
             if (KillaNative.loaded) {
                 val parsed = parseKillaSnapshot(KillaNative.nativePollSnapshot())
                 snapshot = parsed
+                if (parsed.authSessionToken.isNotBlank() && parsed.authSessionToken != savedSessionToken) {
+                    savedSessionToken = parsed.authSessionToken
+                    if (parsed.authEmail.isNotBlank()) savedEmail = parsed.authEmail
+                    if (parsed.authUsername.isNotBlank()) savedUsername = parsed.authUsername
+                    prefs.edit()
+                        .putString("session_token", savedSessionToken)
+                        .putString("auth_email", savedEmail)
+                        .putString("username", savedUsername)
+                        .apply()
+                }
                 if (activeChannelId == null) {
                     activeChannelId = parsed.channels.firstOrNull { !it.isVoice }?.id
                 }
@@ -170,28 +216,25 @@ fun KillaKiwiAndroidApp() {
     MaterialTheme(colorScheme = colorScheme) {
         Surface(modifier = Modifier.fillMaxSize(), color = pal.bg) {
             if (!snapshot.connected) {
-                ConnectScreen(
+                AuthConnectScreen(
                     pal = pal,
                     themeIdx = themeIdx,
                     onPickTheme = { idx ->
                         themeIdx = idx
                         prefs.edit().putInt("theme_idx", idx).apply()
                     },
-                    username = username,
-                    onUsernameChange = { username = it },
+                    initialEmail = savedEmail,
+                    initialUsername = savedUsername,
+                    savedSessionToken = savedSessionToken,
                     inviteLink = inviteLink,
-                    onInviteChange = { inviteLink = it },
-                    connecting = snapshot.connecting,
-                    error = snapshot.statusError ?: KillaNative.loadError,
-                    onConnect = {
-                        prefs.edit()
-                            .putString("username", username.trim())
-                            .putString("invite", inviteLink.trim())
-                            .apply()
-                        if (KillaNative.loaded) {
-                            KillaNative.nativeConnect(inviteLink.trim(), username.trim().ifEmpty { "KillaMobile" })
-                        }
+                    onInviteChange = {
+                        inviteLink = it
+                        prefs.edit().putString("invite", it.trim()).apply()
                     },
+                    snapshot = snapshot,
+                    updateState = updateState,
+                    onCheckUpdate = { triggerUpdateCheck() },
+                    onInstallUpdate = { triggerUpdateInstall(it) },
                 )
             } else {
                 ConnectedAppScaffold(
@@ -219,10 +262,18 @@ fun KillaKiwiAndroidApp() {
                         }
                     },
                     inviteLink = inviteLink,
+                    savedEmail = savedEmail,
+                    savedUsername = savedUsername,
+                    updateState = updateState,
+                    onCheckUpdate = { triggerUpdateCheck() },
+                    onInstallUpdate = { triggerUpdateInstall(it) },
                     onDisconnect = {
-                        if (KillaNative.loaded) {
-                            KillaNative.nativeDisconnect()
-                        }
+                        if (KillaNative.loaded) KillaNative.nativeDisconnect()
+                    },
+                    onSignOut = {
+                        if (KillaNative.loaded) KillaNative.nativeSignOut(savedSessionToken)
+                        savedSessionToken = ""
+                        prefs.edit().remove("session_token").apply()
                     },
                 )
             }
@@ -231,27 +282,151 @@ fun KillaKiwiAndroidApp() {
 }
 
 @Composable
-private fun ConnectScreen(
+private fun UpdateBanner(
+    pal: KillaThemeColors,
+    updateState: AndroidUpdateState,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: (AndroidUpdateState.Available) -> Unit,
+) {
+    when (updateState) {
+        is AndroidUpdateState.Available -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(pal.accent.copy(alpha = 0.16f))
+                    .border(1.dp, pal.accent.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Update v${updateState.version} ready!",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = pal.accent,
+                    )
+                    Text("Tap to download & install APK", fontSize = 10.sp, color = pal.textDim)
+                }
+                Button(
+                    onClick = { onInstallUpdate(updateState) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = pal.accent,
+                        contentColor = if (pal.isLight) Color.White else pal.bg,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Text("Update", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+        is AndroidUpdateState.Downloading -> {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(pal.card)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    "Downloading v${updateState.version}... ${(updateState.progress * 100).toInt()}%",
+                    fontSize = 11.sp,
+                    color = pal.accent,
+                    fontWeight = FontWeight.Bold,
+                )
+                LinearProgressIndicator(
+                    progress = { updateState.progress },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = pal.accent,
+                )
+            }
+        }
+        is AndroidUpdateState.Error -> {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(pal.crimson.copy(alpha = 0.14f))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("Update check failed", fontSize = 11.sp, color = pal.crimson)
+                TextButton(onClick = onCheckUpdate) { Text("Retry", fontSize = 11.sp) }
+            }
+        }
+        else -> {}
+    }
+}
+
+@Composable
+private fun AuthConnectScreen(
     pal: KillaThemeColors,
     themeIdx: Int,
     onPickTheme: (Int) -> Unit,
-    username: String,
-    onUsernameChange: (String) -> Unit,
+    initialEmail: String,
+    initialUsername: String,
+    savedSessionToken: String,
     inviteLink: String,
     onInviteChange: (String) -> Unit,
-    connecting: Boolean,
-    error: String?,
-    onConnect: () -> Unit,
+    snapshot: KillaSnapshot,
+    updateState: AndroidUpdateState,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: (AndroidUpdateState.Available) -> Unit,
 ) {
     val ctx = LocalContext.current
+    var mode by remember { mutableStateOf("signin") } // signin, register, forgot
+    var email by remember(initialEmail) { mutableStateOf(initialEmail) }
+    var username by remember(initialUsername) { mutableStateOf(initialUsername) }
+    var password by remember { mutableStateOf("") }
+    var code by remember { mutableStateOf("") }
+    var newPassword by remember { mutableStateOf("") }
+    var showPassword by remember { mutableStateOf(false) }
+    var showInviteEditor by remember { mutableStateOf(false) }
+
+    val effectiveStage = when (snapshot.authStage) {
+        "verify" -> "verify"
+        "confirm_reset" -> "confirm_reset"
+        else -> mode
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .systemBarsPadding()
+            .verticalScroll(rememberScrollState())
             .padding(20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("v$ANDROID_APP_VERSION", fontSize = 11.sp, color = pal.textDim)
+            OutlinedButton(
+                onClick = onCheckUpdate,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                shape = RoundedCornerShape(50),
+            ) {
+                Text(
+                    when (updateState) {
+                        is AndroidUpdateState.Checking -> "Checking..."
+                        is AndroidUpdateState.UpToDate -> "✓ Up to date"
+                        else -> "↻ Check Update"
+                    },
+                    fontSize = 11.sp,
+                    color = pal.text,
+                )
+            }
+        }
+
+        UpdateBanner(pal, updateState, onCheckUpdate, onInstallUpdate)
+
+        Spacer(Modifier.height(6.dp))
         Text("KILLA", fontSize = 40.sp, fontWeight = FontWeight.Black, color = pal.crimson)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(
@@ -264,9 +439,7 @@ private fun ConnectScreen(
             }
             Text("KIWI ANDROID", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = pal.accent)
         }
-        Spacer(Modifier.height(6.dp))
-        Text("QUIC SFU · E2EE CHAT · LIVE PRESENCE", fontSize = 11.sp, color = pal.textDim)
-        Spacer(Modifier.height(22.dp))
+        Text("QUIC SFU · E2EE CHAT · EMAIL ACCOUNTS", fontSize = 11.sp, color = pal.textDim)
 
         Column(
             modifier = Modifier
@@ -275,58 +448,253 @@ private fun ConnectScreen(
                 .background(pal.panel)
                 .border(1.dp, pal.border, RoundedCornerShape(16.dp))
                 .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("DISPLAY NAME", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
-            OutlinedTextField(
-                value = username,
-                onValueChange = onUsernameChange,
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp),
-            )
-
-            Text("INVITE LINK", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = inviteLink,
-                    onValueChange = onInviteChange,
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp),
-                )
-                OutlinedButton(
-                    onClick = {
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val pasted = cm.primaryClip?.getItemAt(0)?.text?.toString()
-                        if (!pasted.isNullOrBlank()) onInviteChange(pasted.trim())
-                    },
-                    shape = RoundedCornerShape(10.dp),
+            // 1-click saved session resume banner
+            if (savedSessionToken.isNotBlank() && effectiveStage == "signin") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(pal.accent.copy(alpha = 0.14f))
+                        .border(1.dp, pal.accent.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("Paste")
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Welcome back, ${initialUsername.ifBlank { "Member" }}",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = pal.text,
+                        )
+                        if (initialEmail.isNotBlank()) {
+                            Text(initialEmail, fontSize = 11.sp, color = pal.textDim)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            if (KillaNative.loaded) {
+                                KillaNative.nativeAuthResumeSession(inviteLink.trim(), savedSessionToken)
+                            }
+                        },
+                        enabled = !snapshot.connecting,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = pal.accent,
+                            contentColor = if (pal.isLight) Color.White else pal.bg,
+                        ),
+                    ) {
+                        Text("Continue", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    }
                 }
             }
 
-            if (!error.isNullOrBlank()) {
-                Text(error, color = pal.crimson, fontSize = 12.sp)
+            if (effectiveStage != "verify" && effectiveStage != "confirm_reset") {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf("signin" to "Sign In", "register" to "Create Account", "forgot" to "Reset").forEach { (m, lbl) ->
+                        val sel = mode == m
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (sel) pal.accent else pal.card)
+                                .clickable { mode = m }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                lbl,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (sel) (if (pal.isLight) Color.White else pal.bg) else pal.textDim,
+                            )
+                        }
+                    }
+                }
+            }
+
+            when (effectiveStage) {
+                "signin" -> {
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it },
+                        label = { Text("Email") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Password") },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { showPassword = !showPassword }) {
+                                Text(if (showPassword) "Hide" else "Show", fontSize = 11.sp)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                }
+                "register" -> {
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it },
+                        label = { Text("Email") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    OutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = { Text("Username") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text("Password (min 6 chars)") },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            TextButton(onClick = { showPassword = !showPassword }) {
+                                Text(if (showPassword) "Hide" else "Show", fontSize = 11.sp)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                }
+                "verify" -> {
+                    val verifyEmail = snapshot.authEmail.ifBlank { email }
+                    Text("VERIFY YOUR EMAIL", fontWeight = FontWeight.Bold, color = pal.accent, fontSize = 13.sp)
+                    Text("Enter the 6-digit code sent to $verifyEmail", fontSize = 12.sp, color = pal.textDim)
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { code = it },
+                        label = { Text("6-Digit Code") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            if (KillaNative.loaded) KillaNative.nativeAuthResendCode(inviteLink.trim(), verifyEmail)
+                        }) { Text("↻ Resend Code") }
+                        TextButton(onClick = {
+                            if (KillaNative.loaded) KillaNative.nativeDisconnect()
+                            mode = "signin"
+                        }) { Text("← Back") }
+                    }
+                }
+                "forgot" -> {
+                    OutlinedTextField(
+                        value = email,
+                        onValueChange = { email = it },
+                        label = { Text("Account Email") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                }
+                "confirm_reset" -> {
+                    Text("RESET PASSWORD", fontWeight = FontWeight.Bold, color = pal.accent, fontSize = 13.sp)
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { code = it },
+                        label = { Text("6-Digit Reset Code") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    OutlinedTextField(
+                        value = newPassword,
+                        onValueChange = { newPassword = it },
+                        label = { Text("New Password") },
+                        singleLine = true,
+                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                }
+            }
+
+            // Collapsible invite editor
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Server: Killa Kiwi HQ", fontSize = 11.sp, color = pal.textDim)
+                TextButton(onClick = { showInviteEditor = !showInviteEditor }) {
+                    Text(if (showInviteEditor) "Hide Invite" else "Change Server", fontSize = 11.sp)
+                }
+            }
+            if (showInviteEditor) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = inviteLink,
+                        onValueChange = onInviteChange,
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    OutlinedButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val pasted = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                        if (!pasted.isNullOrBlank()) onInviteChange(pasted.trim())
+                    }) { Text("Paste") }
+                }
+            }
+
+            if (!snapshot.authInfoMsg.isNullOrBlank()) {
+                Text(snapshot.authInfoMsg, color = pal.accent, fontSize = 12.sp)
+            }
+            val errTxt = snapshot.statusError ?: KillaNative.loadError
+            if (!errTxt.isNullOrBlank()) {
+                Text(errTxt, color = pal.crimson, fontSize = 12.sp)
+            }
+
+            val btnLabel = if (snapshot.connecting) {
+                "CONNECTING VIA QUIC..."
+            } else {
+                when (effectiveStage) {
+                    "register" -> "CREATE ACCOUNT & SEND CODE"
+                    "verify" -> "VERIFY CODE & SIGN IN"
+                    "forgot" -> "SEND 6-DIGIT RESET CODE"
+                    "confirm_reset" -> "UPDATE PASSWORD"
+                    else -> "SIGN IN"
+                }
             }
 
             Button(
-                onClick = onConnect,
-                enabled = !connecting && KillaNative.loaded,
+                onClick = {
+                    if (!KillaNative.loaded) return@Button
+                    val inv = inviteLink.trim()
+                    when (effectiveStage) {
+                        "register" -> KillaNative.nativeAuthRegister(inv, email.trim(), username.trim(), password)
+                        "verify" -> KillaNative.nativeAuthVerify(inv, snapshot.authEmail.ifBlank { email.trim() }, code.trim())
+                        "forgot" -> KillaNative.nativeAuthRequestReset(inv, email.trim())
+                        "confirm_reset" -> KillaNative.nativeAuthConfirmReset(inv, snapshot.authEmail.ifBlank { email.trim() }, code.trim(), newPassword)
+                        else -> KillaNative.nativeAuthLogin(inv, email.trim(), password)
+                    }
+                },
+                enabled = !snapshot.connecting && KillaNative.loaded,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = pal.crimson, contentColor = Color.White),
                 shape = RoundedCornerShape(12.dp),
             ) {
-                Text(
-                    if (connecting) "CONNECTING VIA QUIC..." else "CONNECT TO SERVER",
-                    fontWeight = FontWeight.Bold,
-                )
+                Text(btnLabel, fontWeight = FontWeight.Bold)
             }
 
-            Spacer(Modifier.height(4.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -371,37 +739,50 @@ private fun ConnectedAppScaffold(
     customStatus: String,
     onUpdatePresence: (String, String) -> Unit,
     inviteLink: String,
+    savedEmail: String,
+    savedUsername: String,
+    updateState: AndroidUpdateState,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: (AndroidUpdateState.Available) -> Unit,
     onDisconnect: () -> Unit,
+    onSignOut: () -> Unit,
 ) {
     Scaffold(
         containerColor = pal.bg,
         topBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(pal.panel)
                     .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Column {
-                    Text(snapshot.serverName, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = pal.text)
-                    Text(
-                        "${snapshot.rttMs.toInt()} ms · ${snapshot.users.size} online · E2EE",
-                        fontSize = 11.sp,
-                        color = pal.accent,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .background(pal.card)
-                        .border(1.dp, pal.border, RoundedCornerShape(50))
-                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text("v0.7.0", fontSize = 11.sp, color = pal.textDim)
+                    Column {
+                        Text(snapshot.serverName, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = pal.text)
+                        Text(
+                            "${snapshot.rttMs.toInt()} ms · ${snapshot.users.size} online · E2EE",
+                            fontSize = 11.sp,
+                            color = pal.accent,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(pal.card)
+                            .border(1.dp, pal.border, RoundedCornerShape(50))
+                            .clickable { onCheckUpdate() }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Text("v$ANDROID_APP_VERSION ↻", fontSize = 11.sp, color = pal.textDim)
+                    }
                 }
+                UpdateBanner(pal, updateState, onCheckUpdate, onInstallUpdate)
             }
         },
         bottomBar = {
@@ -474,7 +855,13 @@ private fun ConnectedAppScaffold(
                     themeIdx = themeIdx,
                     onPickTheme = onPickTheme,
                     inviteLink = inviteLink,
+                    savedEmail = savedEmail,
+                    savedUsername = savedUsername,
+                    updateState = updateState,
+                    onCheckUpdate = onCheckUpdate,
+                    onInstallUpdate = onInstallUpdate,
                     onDisconnect = onDisconnect,
+                    onSignOut = onSignOut,
                 )
             }
         }
@@ -850,7 +1237,13 @@ private fun SettingsTab(
     themeIdx: Int,
     onPickTheme: (Int) -> Unit,
     inviteLink: String,
+    savedEmail: String,
+    savedUsername: String,
+    updateState: AndroidUpdateState,
+    onCheckUpdate: () -> Unit,
+    onInstallUpdate: (AndroidUpdateState.Available) -> Unit,
     onDisconnect: () -> Unit,
+    onSignOut: () -> Unit,
 ) {
     val ctx = LocalContext.current
     val usedGb = snapshot.monthEgressBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
@@ -859,32 +1252,34 @@ private fun SettingsTab(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("THEME STYLE", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            THEMES.forEachIndexed { idx, t ->
-                val sel = idx == themeIdx
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (sel) pal.card else pal.panel)
-                        .border(1.dp, if (sel) pal.accent else pal.border, RoundedCornerShape(10.dp))
-                        .clickable { onPickTheme(idx) }
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(t.name, fontWeight = FontWeight.Bold, color = pal.text)
-                    Box(
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clip(CircleShape)
-                            .background(t.accent)
-                    )
-                }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(pal.panel)
+                .border(1.dp, pal.border, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("ACCOUNT & UPDATES", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+            Text(
+                "${savedUsername.ifBlank { "Member" }} (${savedEmail.ifBlank { "verified" }})",
+                fontWeight = FontWeight.Bold,
+                color = pal.text,
+            )
+            UpdateBanner(pal, updateState, onCheckUpdate, onInstallUpdate)
+            OutlinedButton(onClick = onCheckUpdate, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    when (updateState) {
+                        is AndroidUpdateState.Checking -> "Checking GitHub Releases..."
+                        is AndroidUpdateState.UpToDate -> "✓ Up to date (v$ANDROID_APP_VERSION)"
+                        else -> "↻ Check for Android App Update"
+                    }
+                )
             }
         }
 
@@ -938,17 +1333,52 @@ private fun SettingsTab(
             }
         }
 
-        Spacer(Modifier.weight(1f))
+        Text("THEME STYLE", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            THEMES.forEachIndexed { idx, t ->
+                val sel = idx == themeIdx
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (sel) pal.card else pal.panel)
+                        .border(1.dp, if (sel) pal.accent else pal.border, RoundedCornerShape(10.dp))
+                        .clickable { onPickTheme(idx) }
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(t.name, fontWeight = FontWeight.Bold, color = pal.text)
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(t.accent)
+                    )
+                }
+            }
+        }
 
-        Button(
-            onClick = onDisconnect,
-            colors = ButtonDefaults.buttonColors(containerColor = pal.crimson, contentColor = Color.White),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp),
-            shape = RoundedCornerShape(12.dp),
-        ) {
-            Text("Disconnect from Server", fontWeight = FontWeight.Bold)
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onDisconnect,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text("Disconnect", fontWeight = FontWeight.Bold)
+            }
+            Button(
+                onClick = onSignOut,
+                colors = ButtonDefaults.buttonColors(containerColor = pal.crimson, contentColor = Color.White),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(46.dp),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text("Sign Out", fontWeight = FontWeight.Bold)
+            }
         }
     }
 }
