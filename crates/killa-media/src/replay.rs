@@ -19,15 +19,17 @@ pub struct ReplayAudioFrame {
     pub opus_data: Vec<u8>,
 }
 
-/// 30-second bounded ring buffer storing encoded video frames + Opus audio frames.
+/// 30-second bounded ring buffer storing encoded video frames + independent Opus audio tracks
+/// (Track 2 = Desktop / Application stereo audio, Track 3 = optional Microphone audio).
 /// Exports directly to a valid Matroska (`.mkv`) file playable in VLC/MPV & uploadable to chat!
 pub struct ReplayBuffer {
     max_duration_ms: u64,
     width: u32,
     height: u32,
-    stereo_audio: bool,
+    mic_stereo: bool,
     video: VecDeque<ReplayVideoFrame>,
-    audio: VecDeque<ReplayAudioFrame>,
+    system_audio: VecDeque<ReplayAudioFrame>,
+    mic_audio: VecDeque<ReplayAudioFrame>,
 }
 
 impl ReplayBuffer {
@@ -36,15 +38,22 @@ impl ReplayBuffer {
             max_duration_ms: max_duration_secs * 1000,
             width: 1920,
             height: 1080,
-            stereo_audio: true,
+            mic_stereo: false,
             video: VecDeque::new(),
-            audio: VecDeque::new(),
+            system_audio: VecDeque::new(),
+            mic_audio: VecDeque::new(),
         }
     }
 
     pub fn set_dimensions(&mut self, width: u32, height: u32) {
         self.width = width;
         self.height = height;
+    }
+
+    pub fn clear(&mut self) {
+        self.video.clear();
+        self.system_audio.clear();
+        self.mic_audio.clear();
     }
 
     pub fn push_video(&mut self, frame: ReplayVideoFrame) {
@@ -56,10 +65,27 @@ impl ReplayBuffer {
     }
 
     pub fn push_audio(&mut self, frame: ReplayAudioFrame) {
+        self.push_system_audio(frame);
+    }
+
+    pub fn push_system_audio(&mut self, frame: ReplayAudioFrame) {
         let cutoff = frame.timestamp_ms.saturating_sub(self.max_duration_ms);
-        self.audio.push_back(frame);
-        while self.audio.len() > 2 && self.audio.front().is_some_and(|f| f.timestamp_ms < cutoff) {
-            self.audio.pop_front();
+        self.system_audio.push_back(frame);
+        while self.system_audio.len() > 2
+            && self.system_audio.front().is_some_and(|f| f.timestamp_ms < cutoff)
+        {
+            self.system_audio.pop_front();
+        }
+    }
+
+    pub fn push_mic_audio(&mut self, frame: ReplayAudioFrame, stereo: bool) {
+        self.mic_stereo = stereo;
+        let cutoff = frame.timestamp_ms.saturating_sub(self.max_duration_ms);
+        self.mic_audio.push_back(frame);
+        while self.mic_audio.len() > 2
+            && self.mic_audio.front().is_some_and(|f| f.timestamp_ms < cutoff)
+        {
+            self.mic_audio.pop_front();
         }
     }
 
@@ -87,13 +113,27 @@ impl ReplayBuffer {
         }
         let t0 = vid_slice[0].timestamp_ms;
         let codec = vid_slice[0].codec;
-        let aud_slice: Vec<&ReplayAudioFrame> = self
-            .audio
+        let sys_slice: Vec<&ReplayAudioFrame> = self
+            .system_audio
+            .iter()
+            .filter(|a| a.timestamp_ms >= t0)
+            .collect();
+        let mic_slice: Vec<&ReplayAudioFrame> = self
+            .mic_audio
             .iter()
             .filter(|a| a.timestamp_ms >= t0)
             .collect();
 
-        let bytes = build_mkv_bytes(self.width, self.height, codec, self.stereo_audio, t0, &vid_slice, &aud_slice);
+        let bytes = build_mkv_bytes(
+            self.width,
+            self.height,
+            codec,
+            self.mic_stereo,
+            t0,
+            &vid_slice,
+            &sys_slice,
+            &mic_slice,
+        );
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -155,15 +195,39 @@ fn simple_block(track_num: u8, rel_ms: i16, keyframe: bool, data: &[u8]) -> Vec<
     ebml_elem(&[0xA3], &payload)
 }
 
+fn opus_track_entry(track_num: u64, name: &str, stereo: bool) -> Vec<u8> {
+    let mut a_aud = Vec::new();
+    a_aud.extend(ebml_f64(&[0xB5], 48_000.0));
+    a_aud.extend(ebml_uint(&[0x9F], if stereo { 2 } else { 1 }));
+    let mut a_entry = Vec::new();
+    a_entry.extend(ebml_uint(&[0xD7], track_num));
+    a_entry.extend(ebml_uint(&[0x73, 0xC5], track_num));
+    a_entry.extend(ebml_uint(&[0x83], 2)); // TrackType = audio
+    a_entry.extend(ebml_str(&[0x53, 0x6E], name)); // Track Name
+    a_entry.extend(ebml_str(&[0x86], "A_OPUS"));
+    let mut opus_head = Vec::with_capacity(19);
+    opus_head.extend_from_slice(b"OpusHead");
+    opus_head.push(1); // version
+    opus_head.push(if stereo { 2 } else { 1 });
+    opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
+    opus_head.extend_from_slice(&48_000u32.to_le_bytes());
+    opus_head.extend_from_slice(&0i16.to_le_bytes()); // gain
+    opus_head.push(0); // channel mapping family
+    a_entry.extend(ebml_elem(&[0x63, 0xA2], &opus_head));
+    a_entry.extend(ebml_elem(&[0xE1], &a_aud));
+    ebml_elem(&[0xAE], &a_entry)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_mkv_bytes(
     width: u32,
     height: u32,
     codec: VideoCodec,
-    stereo_audio: bool,
+    mic_stereo: bool,
     t0_ms: u64,
     videos: &[&ReplayVideoFrame],
-    audios: &[&ReplayAudioFrame],
+    sys_audios: &[&ReplayAudioFrame],
+    mic_audios: &[&ReplayAudioFrame],
 ) -> Vec<u8> {
     // EBML Header
     let mut header_body = Vec::new();
@@ -206,54 +270,62 @@ fn build_mkv_bytes(
     v_entry.extend(ebml_elem(&[0xE0], &v_vid));
     tracks_body.extend(ebml_elem(&[0xAE], &v_entry));
 
-    // Track 2: Audio (Opus)
-    if !audios.is_empty() {
-        let mut a_aud = Vec::new();
-        a_aud.extend(ebml_f64(&[0xB5], 48_000.0));
-        a_aud.extend(ebml_uint(&[0x9F], if stereo_audio { 2 } else { 1 }));
-        let mut a_entry = Vec::new();
-        a_entry.extend(ebml_uint(&[0xD7], 2));
-        a_entry.extend(ebml_uint(&[0x73, 0xC5], 2));
-        a_entry.extend(ebml_uint(&[0x83], 2)); // TrackType = audio
-        a_entry.extend(ebml_str(&[0x86], "A_OPUS"));
-        // Minimal OpusHead CodecPrivate (19 bytes)
-        let mut opus_head = Vec::with_capacity(19);
-        opus_head.extend_from_slice(b"OpusHead");
-        opus_head.push(1); // version
-        opus_head.push(if stereo_audio { 2 } else { 1 });
-        opus_head.extend_from_slice(&312u16.to_le_bytes()); // pre-skip
-        opus_head.extend_from_slice(&48_000u32.to_le_bytes());
-        opus_head.extend_from_slice(&0i16.to_le_bytes()); // gain
-        opus_head.push(0); // channel mapping family
-        a_entry.extend(ebml_elem(&[0x63, 0xA2], &opus_head));
-        a_entry.extend(ebml_elem(&[0xE1], &a_aud));
-        tracks_body.extend(ebml_elem(&[0xAE], &a_entry));
-    }
+    // Track 2: Desktop / App Stereo Audio (Opus)
+    let sys_track_num: Option<u8> = if !sys_audios.is_empty() {
+        tracks_body.extend(opus_track_entry(2, "Desktop / App Audio", true));
+        Some(2)
+    } else {
+        None
+    };
+
+    // Track 3 (or 2 if no system audio): Microphone Audio (Opus)
+    let mic_track_num: Option<u8> = if !mic_audios.is_empty() {
+        let tn = if sys_track_num.is_some() { 3 } else { 2 };
+        tracks_body.extend(opus_track_entry(tn as u64, "Microphone", mic_stereo));
+        Some(tn)
+    } else {
+        None
+    };
     let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
 
-    // Single Cluster containing time-sorted video & audio blocks
+    // Single Cluster containing time-sorted video & audio blocks across all active tracks
     let mut cluster_body = Vec::new();
     cluster_body.extend(ebml_uint(&[0xE7], 0)); // Timecode 0
 
     let mut vi = 0usize;
-    let mut ai = 0usize;
-    while vi < videos.len() || ai < audios.len() {
-        let pick_video = match (videos.get(vi), audios.get(ai)) {
-            (Some(v), Some(a)) => v.timestamp_ms <= a.timestamp_ms,
-            (Some(_), None) => true,
-            (None, Some(_)) => false,
-            (None, None) => break,
+    let mut si = 0usize;
+    let mut mi = 0usize;
+    loop {
+        let tv = videos.get(vi).map(|f| f.timestamp_ms).unwrap_or(u64::MAX);
+        let ts = if sys_track_num.is_some() {
+            sys_audios.get(si).map(|f| f.timestamp_ms).unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
         };
-        if pick_video {
+        let tm = if mic_track_num.is_some() {
+            mic_audios.get(mi).map(|f| f.timestamp_ms).unwrap_or(u64::MAX)
+        } else {
+            u64::MAX
+        };
+        let min_t = tv.min(ts).min(tm);
+        if min_t == u64::MAX {
+            break;
+        }
+        if tv == min_t {
             let v = videos[vi];
             let rel = (v.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
             cluster_body.extend(simple_block(1, rel, v.is_keyframe, &v.data));
             vi += 1;
-        } else {
-            let a = audios[ai];
+        } else if ts == min_t {
+            let a = sys_audios[si];
             let rel = (a.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
-            cluster_body.extend(simple_block(2, rel, true, &a.opus_data));
-            ai += 1;
+            cluster_body.extend(simple_block(sys_track_num.unwrap(), rel, true, &a.opus_data));
+            si += 1;
+        } else {
+            let a = mic_audios[mi];
+            let rel = (a.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
+            cluster_body.extend(simple_block(mic_track_num.unwrap(), rel, true, &a.opus_data));
+            mi += 1;
         }
     }
     let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);

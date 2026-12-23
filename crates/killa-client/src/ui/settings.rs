@@ -3,6 +3,8 @@ use killa_protocol::{DenoiseMode, ThemePreset, VideoCodec};
 
 use crate::activity::{send_spotify_media_cmd, SpotifyMediaCmd};
 use crate::app::KillaApp;
+use crate::hotkeys::{egui_key_to_name, HotkeyAction, HotkeyBinding, HotkeyConfig};
+use crate::media_bridge::ClipAudioSource;
 use crate::theme::{
     draw_avatar_circle, pill_badge, preset_label, section_card, segmented_button,
     segmented_pill_frame, toggle_row, KillaPalette, UiCustomization, UiDensity,
@@ -14,6 +16,7 @@ pub enum SettingsTab {
     AudioSender,
     VideoSender,
     Participants,
+    Hotkeys,
     Hardware,
     SecurityAndTheme,
 }
@@ -30,6 +33,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                     (SettingsTab::AudioSender, "Audio"),
                     (SettingsTab::VideoSender, "Video"),
                     (SettingsTab::Participants, "Participants"),
+                    (SettingsTab::Hotkeys, "Hotkeys"),
                     (SettingsTab::Hardware, "GPU & Codecs"),
                     (SettingsTab::SecurityAndTheme, "Theme & App"),
                 ] {
@@ -51,6 +55,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 SettingsTab::AudioSender => show_audio_sender(app, ui),
                 SettingsTab::VideoSender => show_video_sender(app, ui),
                 SettingsTab::Participants => show_participants_receiver(app, ui),
+                SettingsTab::Hotkeys => show_hotkeys(app, ui),
                 SettingsTab::Hardware => show_hardware(app, ui),
                 SettingsTab::SecurityAndTheme => show_security_theme(app, ui),
             }
@@ -636,6 +641,57 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
         }
     });
 
+    ui.add_space(10.0);
+    section_card(
+        ui,
+        "30-SECOND REPLAY CLIPS AUDIO",
+        Some("Choose whether saved .mkv clips record whole Desktop audio or Captured App audio (+ optional Mic track)"),
+        &pal,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Clip Audio Source").size(12.0).color(pal.text_dim));
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for src in [
+                            ClipAudioSource::Desktop,
+                            ClipAudioSource::Application,
+                            ClipAudioSource::DesktopAndMic,
+                            ClipAudioSource::ApplicationAndMic,
+                        ] {
+                            if segmented_button(
+                                ui,
+                                src.label(),
+                                app.clip_audio_source == src,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                app.clip_audio_source = src;
+                                app.save_prefs();
+                            }
+                        }
+                    });
+                });
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Save Clip Hotkey: {}",
+                        app.hotkeys.save_clip.display_label()
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(pal.accent),
+                );
+                if ui.small_button("Customize Hotkeys ->").clicked() {
+                    app.settings_tab = SettingsTab::Hotkeys;
+                }
+            });
+        },
+    );
+
     ui.add_space(12.0);
     let btn = egui::Button::new(
         RichText::new(if app.is_streaming {
@@ -867,6 +923,176 @@ fn show_participants_receiver(app: &mut KillaApp, ui: &mut egui::Ui) {
     if v_changed {
         app.update_video_rx(target_id, vcfg);
     }
+}
+
+fn show_hotkeys(app: &mut KillaApp, ui: &mut egui::Ui) {
+    let pal = app.palette();
+    ui.label(
+        RichText::new("Customizable Global Hotkeys")
+            .size(19.0)
+            .strong()
+            .color(pal.text),
+    );
+    ui.label(
+        RichText::new("Every shortcut works globally across games and fullscreen apps. Click Record and press any key combo (Esc to cancel).")
+            .size(12.0)
+            .color(pal.text_dim),
+    );
+    ui.add_space(10.0);
+
+    // Live key capture when recording a shortcut
+    if let Some(target_action) = app.recording_hotkey {
+        let mut captured: Option<Option<HotkeyBinding>> = None;
+        ui.ctx().input(|i| {
+            if i.key_pressed(egui::Key::Escape) {
+                captured = Some(None);
+                return;
+            }
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if let Some(key_name) = egui_key_to_name(*key) {
+                        captured = Some(Some(HotkeyBinding::new(
+                            modifiers.ctrl || modifiers.command,
+                            modifiers.shift,
+                            modifiers.alt,
+                            key_name,
+                        )));
+                        break;
+                    }
+                }
+            }
+        });
+        if let Some(result) = captured {
+            app.recording_hotkey = None;
+            if let Some(binding) = result {
+                let lbl = binding.display_label();
+                app.hotkeys.set(target_action, binding);
+                app.reapply_hotkeys();
+                app.push_toast(format!("Bound {} -> {lbl}", target_action.label()));
+            }
+        }
+    }
+
+    section_card(ui, "KEYBINDINGS", None, &pal, |ui| {
+        for &action in HotkeyAction::all() {
+            let is_rec = app.recording_hotkey == Some(action);
+            let cur_lbl = app.hotkeys.get(action).display_label();
+
+            egui::Frame::new()
+                .fill(if is_rec { pal.accent_soft } else { pal.panel })
+                .stroke(Stroke::new(
+                    1.0,
+                    if is_rec { pal.accent } else { pal.border },
+                ))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(action.label())
+                                    .size(13.0)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                            ui.label(
+                                RichText::new(action.description())
+                                    .size(11.0)
+                                    .color(pal.text_dim),
+                            );
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Clear").size(11.0).color(pal.text_dim),
+                                    )
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(8)),
+                                )
+                                .clicked()
+                            {
+                                app.recording_hotkey = None;
+                                app.hotkeys.set(action, HotkeyBinding::unbound());
+                                app.reapply_hotkeys();
+                            }
+
+                            let rec_btn = egui::Button::new(
+                                RichText::new(if is_rec {
+                                    "Press keys... (Esc)"
+                                } else {
+                                    "Record Key"
+                                })
+                                .size(11.0)
+                                .strong()
+                                .color(if is_rec {
+                                    if pal.is_light {
+                                        Color32::WHITE
+                                    } else {
+                                        pal.bg
+                                    }
+                                } else {
+                                    pal.text
+                                }),
+                            )
+                            .fill(if is_rec { pal.accent } else { pal.card })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if is_rec { pal.accent } else { pal.border },
+                            ))
+                            .corner_radius(CornerRadius::same(8));
+                            if ui.add(rec_btn).clicked() {
+                                app.recording_hotkey = if is_rec { None } else { Some(action) };
+                            }
+
+                            pill_badge(
+                                ui,
+                                &cur_lbl,
+                                if app.hotkeys.get(action).enabled {
+                                    pal.card
+                                } else {
+                                    pal.bg
+                                },
+                                if app.hotkeys.get(action).enabled {
+                                    pal.accent
+                                } else {
+                                    pal.text_dim
+                                },
+                            );
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        ui.add_space(4.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new("Reset All Hotkeys to Defaults")
+                        .size(11.5)
+                        .color(pal.text),
+                )
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(8)),
+            )
+            .clicked()
+        {
+            app.recording_hotkey = None;
+            app.hotkeys = HotkeyConfig::default();
+            app.reapply_hotkeys();
+            app.push_toast("Hotkeys reset to defaults!");
+        }
+    });
 }
 
 fn show_hardware(app: &mut KillaApp, ui: &mut egui::Ui) {

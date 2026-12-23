@@ -1,6 +1,5 @@
 use egui::{CornerRadius, RichText, Stroke, TextureHandle};
-use global_hotkey::hotkey::{Code, HotKey, Modifiers};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::{GlobalHotKeyEvent, HotKeyState};
 use killa_media::CaptureSource;
 use killa_protocol::{
     ActivityInfo, AudioReceiverConfig, AudioSenderConfig, ChannelId, ChannelInfo, ChannelKind,
@@ -15,7 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::activity::{ActivityMonitor, LocalActivitySnapshot};
-use crate::media_bridge::MediaBridge;
+use crate::hotkeys::{HotkeyAction, HotkeyConfig, HotkeyRegistry};
+use crate::media_bridge::{ClipAudioSource, MediaBridge};
 use crate::net::{derive_bootstrap_room_cipher, spawn_client, NetCommand, NetEvent, NetHandle};
 use crate::theme::{
     card_shadow, draw_update_banner, install_system_fallback_fonts, segmented_button,
@@ -47,6 +47,10 @@ struct ClientPrefs {
     custom_game_override: String,
     #[serde(default = "default_master_output_volume")]
     master_output_volume: f32,
+    #[serde(default)]
+    clip_audio_source: ClipAudioSource,
+    #[serde(default)]
+    hotkeys: HotkeyConfig,
 }
 
 fn default_master_output_volume() -> f32 {
@@ -156,6 +160,7 @@ pub struct KillaApp {
     pub is_streaming: bool,
     pub mic_loopback_test: bool,
     pub master_output_volume: f32,
+    pub clip_audio_source: ClipAudioSource,
 
     // Rendering & telemetry
     pub video_textures: HashMap<UserId, (u64, TextureHandle)>,
@@ -168,12 +173,11 @@ pub struct KillaApp {
     last_fps_sample: Instant,
     last_speaking_sent: bool,
 
-    // Toasts & global hotkeys
+    // Toasts & customizable global hotkeys
     toasts: VecDeque<(String, Instant)>,
-    _hotkey_mgr: Option<GlobalHotKeyManager>,
-    hk_mute_id: Option<u32>,
-    hk_deaf_id: Option<u32>,
-    hk_clip_id: Option<u32>,
+    pub hotkeys: HotkeyConfig,
+    pub recording_hotkey: Option<HotkeyAction>,
+    hotkey_registry: HotkeyRegistry,
 
     // Optional automated smoke test exit
     smoke_frames_remaining: Option<u32>,
@@ -284,6 +288,14 @@ impl KillaApp {
             .as_ref()
             .map(|p| p.master_output_volume.clamp(0.0, 5.0))
             .unwrap_or(2.0);
+        let clip_audio_source = saved
+            .as_ref()
+            .map(|p| p.clip_audio_source)
+            .unwrap_or_default();
+        let hotkeys = saved
+            .as_ref()
+            .map(|p| p.hotkeys.clone())
+            .unwrap_or_default();
         let my_accent = ui_custom.avatar_rgb;
 
         install_system_fallback_fonts(&cc.egui_ctx);
@@ -294,23 +306,8 @@ impl KillaApp {
         let media = MediaBridge::new(dummy_tx);
         media.set_master_volume(master_output_volume);
 
-        // Register global hotkeys safely (non-fatal if another app already owns them).
-        let hotkey_mgr = GlobalHotKeyManager::new().ok();
-        let (mut hk_mute_id, mut hk_deaf_id, mut hk_clip_id) = (None, None, None);
-        if let Some(mgr) = &hotkey_mgr {
-            let hk_m = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM);
-            let hk_d = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD);
-            let hk_c = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyC);
-            if mgr.register(hk_m).is_ok() {
-                hk_mute_id = Some(hk_m.id());
-            }
-            if mgr.register(hk_d).is_ok() {
-                hk_deaf_id = Some(hk_d.id());
-            }
-            if mgr.register(hk_c).is_ok() {
-                hk_clip_id = Some(hk_c.id());
-            }
-        }
+        // Register customizable global hotkeys safely (non-fatal if another app already owns one).
+        let hotkey_registry = HotkeyRegistry::new(&hotkeys);
 
         let default_win = media.windows.first().map(|w| w.hwnd);
         let should_auto_connect = auto_invite
@@ -382,6 +379,7 @@ impl KillaApp {
             is_streaming: false,
             mic_loopback_test: false,
             master_output_volume,
+            clip_audio_source,
             video_textures: HashMap::new(),
             focused_stream: None,
             pip_streams: Vec::new(),
@@ -392,10 +390,9 @@ impl KillaApp {
             last_fps_sample: Instant::now(),
             last_speaking_sent: false,
             toasts: VecDeque::new(),
-            _hotkey_mgr: hotkey_mgr,
-            hk_mute_id,
-            hk_deaf_id,
-            hk_clip_id,
+            hotkeys,
+            recording_hotkey: None,
+            hotkey_registry,
             smoke_frames_remaining: if smoke_test { Some(5) } else { None },
             activity_monitor: ActivityMonitor::start(),
             local_activity: LocalActivitySnapshot::default(),
@@ -603,6 +600,8 @@ impl KillaApp {
             share_spotify_activity: self.share_spotify_activity,
             custom_game_override: self.custom_game_override.clone(),
             master_output_volume: self.master_output_volume,
+            clip_audio_source: self.clip_audio_source,
+            hotkeys: self.hotkeys.clone(),
         };
         if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
             let _ = std::fs::write(path, json);
@@ -622,6 +621,14 @@ impl KillaApp {
         self.theme = preset;
         self.apply_appearance(ctx);
         self.save_prefs();
+    }
+
+    pub fn reapply_hotkeys(&mut self) {
+        let warnings = self.hotkey_registry.apply(&self.hotkeys);
+        self.save_prefs();
+        for w in warnings {
+            self.push_toast(w);
+        }
     }
 
     pub fn set_presence_choice(&mut self, choice: PresenceStatus) {
@@ -858,7 +865,13 @@ impl KillaApp {
         } else {
             None
         };
-        match self.media.start_streaming(my_id, source, &self.video_sender, cipher) {
+        match self.media.start_streaming(
+            my_id,
+            source,
+            &self.video_sender,
+            cipher,
+            self.clip_audio_source,
+        ) {
             Ok(backend) => {
                 self.is_streaming = true;
                 self.video_sender.active_backend = backend.clone();
@@ -973,15 +986,24 @@ impl KillaApp {
     }
 
     fn poll_network_and_media(&mut self) {
-        // Global hotkeys
+        // Customizable global hotkeys (paused while recording a new shortcut)
         while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-            if ev.state == HotKeyState::Pressed {
-                if Some(ev.id) == self.hk_mute_id {
-                    self.toggle_mute();
-                } else if Some(ev.id) == self.hk_deaf_id {
-                    self.toggle_deafen();
-                } else if Some(ev.id) == self.hk_clip_id {
-                    self.save_replay_clip();
+            if self.recording_hotkey.is_some() {
+                continue;
+            }
+            if let Some(action) = self.hotkey_registry.lookup(ev.id) {
+                match (action, ev.state) {
+                    (HotkeyAction::ToggleMute, HotKeyState::Pressed) => self.toggle_mute(),
+                    (HotkeyAction::ToggleDeafen, HotKeyState::Pressed) => self.toggle_deafen(),
+                    (HotkeyAction::SaveClip, HotKeyState::Pressed) => self.save_replay_clip(),
+                    (HotkeyAction::ToggleStream, HotKeyState::Pressed) => self.toggle_streaming(),
+                    (HotkeyAction::PushToTalk, HotKeyState::Pressed) => {
+                        self.media.set_ptt_active(true);
+                    }
+                    (HotkeyAction::PushToTalk, HotKeyState::Released) => {
+                        self.media.set_ptt_active(false);
+                    }
+                    _ => {}
                 }
             }
         }

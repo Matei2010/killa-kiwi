@@ -91,6 +91,39 @@ pub struct StreamSessionStats {
     pub replay_frames: usize,
 }
 
+/// Which audio source(s) to record into 30-second `.mkv` replay clips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum ClipAudioSource {
+    /// Whole Windows desktop audio (games, browser, music, and friends' voices).
+    Desktop,
+    /// Captured game/app window audio only (falls back to Desktop when streaming a full monitor).
+    Application,
+    /// Whole Windows desktop audio (Track 2) + your Microphone (Track 3).
+    #[default]
+    DesktopAndMic,
+    /// Captured Application audio (Track 2) + your Microphone (Track 3).
+    ApplicationAndMic,
+}
+
+impl ClipAudioSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Whole Desktop",
+            Self::Application => "Captured App Only",
+            Self::DesktopAndMic => "Desktop + Mic",
+            Self::ApplicationAndMic => "App + Mic",
+        }
+    }
+
+    pub fn includes_mic(self) -> bool {
+        matches!(self, Self::DesktopAndMic | Self::ApplicationAndMic)
+    }
+
+    pub fn prefers_app_only(self) -> bool {
+        matches!(self, Self::Application | Self::ApplicationAndMic)
+    }
+}
+
 /// Shared lock-free / lightweight runtime state accessed by the dedicated background media threads
 /// so audio capture, playback, E2EE decrypt, and video decoding continue running at 100% speed
 /// even when the desktop window is minimized!
@@ -100,6 +133,7 @@ pub struct MediaRuntimeState {
     pub e2ee_enabled: AtomicBool,
     pub am_speaking: AtomicBool,
     pub is_streaming: AtomicBool,
+    pub clip_record_mic: AtomicBool,
     pub room_cipher: RwLock<Option<RoomCipher>>,
     pub outgoing_dgram_tx: RwLock<Option<tokio::sync::mpsc::UnboundedSender<Bytes>>>,
 }
@@ -112,6 +146,7 @@ impl Default for MediaRuntimeState {
             e2ee_enabled: AtomicBool::new(true),
             am_speaking: AtomicBool::new(false),
             is_streaming: AtomicBool::new(false),
+            clip_record_mic: AtomicBool::new(true),
             room_cipher: RwLock::new(None),
             outgoing_dgram_tx: RwLock::new(None),
         }
@@ -131,6 +166,8 @@ pub struct MediaBridge {
     in_dgram_tx: Sender<Bytes>,
     app_audio_capture: Option<AppAudioCapture>,
     app_audio_stop: Arc<AtomicBool>,
+    clip_audio_capture: Option<AppAudioCapture>,
+    clip_audio_stop: Arc<AtomicBool>,
 
     // Preserved across audio device restarts
     saved_muted: Arc<AtomicBool>,
@@ -276,11 +313,16 @@ impl MediaBridge {
                             let _ = dgram_tx.send(s_dg);
                         }
 
-                        if rt.is_streaming.load(Ordering::Relaxed) {
-                            rb.lock().push_audio(ReplayAudioFrame {
-                                timestamp_ms: ts_us / 1000,
-                                opus_data: pkt.opus_bytes,
-                            });
+                        if rt.is_streaming.load(Ordering::Relaxed)
+                            && rt.clip_record_mic.load(Ordering::Relaxed)
+                        {
+                            rb.lock().push_mic_audio(
+                                ReplayAudioFrame {
+                                    timestamp_ms: ts_us / 1000,
+                                    opus_data: pkt.opus_bytes,
+                                },
+                                pkt.stereo,
+                            );
                         }
                     }
                 });
@@ -541,6 +583,8 @@ impl MediaBridge {
             in_dgram_tx,
             app_audio_capture: None,
             app_audio_stop: Arc::new(AtomicBool::new(false)),
+            clip_audio_capture: None,
+            clip_audio_stop: Arc::new(AtomicBool::new(false)),
             saved_muted: Arc::new(AtomicBool::new(false)),
             saved_deafened: Arc::new(AtomicBool::new(false)),
             saved_ptt: Arc::new(AtomicBool::new(false)),
@@ -721,16 +765,20 @@ impl MediaBridge {
         )
     }
 
-    /// Start full-native-quality 120fps screen/window streaming + optional Saver simulcast + optional per-app WASAPI game audio loopback.
+    /// Start full-native-quality 120fps screen/window streaming + optional Saver simulcast + optional per-app WASAPI game audio loopback + 30s replay clip audio capture.
     pub fn start_streaming(
         &mut self,
         my_id: UserId,
         source: CaptureSource,
         cfg: &VideoSenderConfig,
         e2ee: Option<RoomCipher>,
+        clip_audio: ClipAudioSource,
     ) -> Result<String> {
         self.stop_streaming();
         self.runtime.is_streaming.store(true, Ordering::Relaxed);
+        self.runtime
+            .clip_record_mic
+            .store(clip_audio.includes_mic(), Ordering::Relaxed);
 
         let (cap_tx, cap_rx) = bounded::<CapturedFrame>(4);
         let capturer = ScreenCapturer::start(
@@ -780,6 +828,7 @@ impl MediaBridge {
 
         {
             let mut rb = self.replay.lock();
+            rb.clear();
             rb.set_dimensions(cfg.width, cfg.height);
         }
         self.stream_stats.write().active_backend = active_backend.clone();
@@ -975,19 +1024,26 @@ impl MediaBridge {
                 }
             })?;
 
+        let window_pid = match source {
+            CaptureSource::Window { hwnd, .. } => self
+                .windows
+                .iter()
+                .find(|w| w.hwnd == hwnd)
+                .map(|w| w.pid)
+                .unwrap_or(0),
+            CaptureSource::Monitor(_) => 0,
+        };
+        let clip_pid = if clip_audio.prefers_app_only() {
+            window_pid
+        } else {
+            0 // 0 = whole Windows desktop render loopback
+        };
+        let share_loopback_for_clip = cfg.capture_app_audio && (window_pid == clip_pid);
+
         // Per-app WASAPI game audio loopback (streams ONLY the game, never echoing friends!).
         if cfg.capture_app_audio {
-            let pid = match source {
-                CaptureSource::Window { hwnd, .. } => self
-                    .windows
-                    .iter()
-                    .find(|w| w.hwnd == hwnd)
-                    .map(|w| w.pid)
-                    .unwrap_or(0),
-                CaptureSource::Monitor(_) => 0,
-            };
             let (pcm_tx, pcm_rx) = bounded::<Vec<f32>>(64);
-            if let Ok(cap) = AppAudioCapture::start(pid, pcm_tx) {
+            if let Ok(cap) = AppAudioCapture::start(window_pid, pcm_tx) {
                 self.app_audio_capture = Some(cap);
                 let stop_a = Arc::new(AtomicBool::new(false));
                 self.app_audio_stop = stop_a.clone();
@@ -1025,10 +1081,12 @@ impl MediaBridge {
                                         timestamp_us: ts_us,
                                     };
                                     fid = fid.wrapping_add(1);
-                                    replay_a.lock().push_audio(ReplayAudioFrame {
-                                        timestamp_ms: ts_us / 1000,
-                                        opus_data: opus.clone(),
-                                    });
+                                    if share_loopback_for_clip {
+                                        replay_a.lock().push_system_audio(ReplayAudioFrame {
+                                            timestamp_ms: ts_us / 1000,
+                                            opus_data: opus.clone(),
+                                        });
+                                    }
                                     let dg = if let Some(c) = &e2ee {
                                         if let Ok(ct) = c.encrypt_media(&header, &opus) {
                                             encode_datagram(&header, &ct)
@@ -1046,6 +1104,43 @@ impl MediaBridge {
             }
         }
 
+        // Dedicated WASAPI Desktop / Application loopback for 30s Replay Clips
+        // (runs whenever clip audio isn't already shared with the stream loopback above).
+        if !share_loopback_for_clip {
+            let (pcm_tx, pcm_rx) = bounded::<Vec<f32>>(64);
+            if let Ok(cap) = AppAudioCapture::start(clip_pid, pcm_tx) {
+                self.clip_audio_capture = Some(cap);
+                let stop_c = Arc::new(AtomicBool::new(false));
+                self.clip_audio_stop = stop_c.clone();
+                let replay_c = self.replay.clone();
+                let start_c = self.start_instant;
+                let _ = std::thread::Builder::new()
+                    .name("killa-clip-audio".into())
+                    .spawn(move || {
+                        let Ok(mut enc) = KillaOpusEncoder::new(true, 10, 192) else {
+                            return;
+                        };
+                        let mut acc = Vec::<f32>::with_capacity(4800);
+                        while !stop_c.load(Ordering::Relaxed) {
+                            let Ok(chunk) = pcm_rx.recv_timeout(Duration::from_millis(25)) else {
+                                continue;
+                            };
+                            acc.extend(chunk);
+                            while acc.len() >= 960 {
+                                let frame: Vec<f32> = acc.drain(0..960).collect();
+                                if let Ok(opus) = enc.encode(&frame) {
+                                    let ts_us = start_c.elapsed().as_micros() as u64;
+                                    replay_c.lock().push_system_audio(ReplayAudioFrame {
+                                        timestamp_ms: ts_us / 1000,
+                                        opus_data: opus,
+                                    });
+                                }
+                            }
+                        }
+                    });
+            }
+        }
+
         Ok(active_backend)
     }
 
@@ -1053,11 +1148,15 @@ impl MediaBridge {
         self.runtime.is_streaming.store(false, Ordering::Relaxed);
         self.video_enc_stop.store(true, Ordering::Relaxed);
         self.app_audio_stop.store(true, Ordering::Relaxed);
+        self.clip_audio_stop.store(true, Ordering::Relaxed);
         if let Some(c) = self.capturer.take() {
             c.stop();
         }
         if let Some(a) = self.app_audio_capture.take() {
             a.stop();
+        }
+        if let Some(ca) = self.clip_audio_capture.take() {
+            ca.stop();
         }
         self.stream_stats.write().active_backend = "Idle".into();
         self.stream_stats.write().sent_fps = 0.0;

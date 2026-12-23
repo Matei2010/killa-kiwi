@@ -1,5 +1,6 @@
 mod activity;
 mod app;
+mod hotkeys;
 mod media_bridge;
 mod net;
 mod theme;

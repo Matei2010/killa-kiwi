@@ -132,8 +132,14 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             pal.crimson,
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let hk_lbl = app.hotkeys.save_clip.display_label();
+            let clip_text = if app.hotkeys.save_clip.enabled {
+                format!("Save 30s Clip ({hk_lbl})")
+            } else {
+                "Save 30s Clip".to_string()
+            };
             let clip_btn = egui::Button::new(
-                RichText::new("Save 30s Clip")
+                RichText::new(clip_text)
                     .size(11.0)
                     .strong()
                     .color(pal.text),
@@ -141,7 +147,14 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             .fill(pal.card)
             .stroke(Stroke::new(1.0, pal.border))
             .corner_radius(CornerRadius::same(255));
-            if ui.add(clip_btn).clicked() {
+            if ui
+                .add(clip_btn)
+                .on_hover_text(format!(
+                    "Audio: {} (change in Settings -> Video)",
+                    app.clip_audio_source.label()
+                ))
+                .clicked()
+            {
                 app.save_replay_clip();
             }
             if app.focused_stream.is_some() {
