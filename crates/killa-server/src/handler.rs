@@ -2,11 +2,11 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use killa_protocol::{
     AudioSenderConfig, BlobStreamReq, BlobStreamResp, ClientMsg, NetworkConfig, ServerMsg,
-    SoundboardClipInfo, UserId, UserInfo, MAX_CONTROL_MSG_BYTES,
+    SoundboardClipInfo, UserInfo, MAX_CONTROL_MSG_BYTES,
 };
 use parking_lot::RwLock;
 use quinn::{Connection, RecvStream, SendStream};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -114,13 +114,9 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         id: user_id,
         info: RwLock::new(user_info.clone()),
         conn: conn.clone(),
-        public_addr: remote,
-        local_addrs: RwLock::new(Vec::new()),
-        p2p_cert_pin: RwLock::new([0u8; 32]),
-        direct_peers: RwLock::new(HashSet::new()),
         ctrl_tx,
         subscriptions: RwLock::new(HashMap::new()),
-        video_relay_limiter: parking_lot::Mutex::new(crate::state::ServerVideoRelayLimiter::default()),
+        video_stats: parking_lot::Mutex::new(crate::state::VideoRelayStats::default()),
         echo_enabled: std::sync::atomic::AtomicBool::new(false),
     });
 
@@ -203,17 +199,8 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     writer_task.abort();
     datagram_task.abort();
     blob_task.abort();
-    let old_vc = peer.info.read().voice_channel;
     state.peers.remove(&user_id);
-    state.active_trees.remove(&user_id);
-    for entry in state.peers.iter() {
-        entry.value().direct_peers.write().remove(&user_id);
-    }
     state.broadcast_ctrl(ServerMsg::UserLeft { user_id }, None);
-    if let Some(cid) = old_vc {
-        state.broadcast_channel_endpoints(cid);
-        state.recompute_channel_trees(cid);
-    }
     info!("peer #{user_id} '{display_name}' left");
 }
 
@@ -317,25 +304,14 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             }
         }
         ClientMsg::JoinVoice { channel_id } => {
-            let old_vc = peer.info.read().voice_channel;
             let updated = {
                 let mut info = peer.info.write();
                 info.voice_channel = Some(channel_id);
                 info.clone()
             };
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
-            if let Some(prev) = old_vc {
-                if prev != channel_id {
-                    state.broadcast_channel_endpoints(prev);
-                    state.recompute_channel_trees(prev);
-                }
-            }
-            state.broadcast_channel_endpoints(channel_id);
-            state.coordinate_channel_punches(channel_id);
-            state.recompute_channel_trees(channel_id);
         }
         ClientMsg::LeaveVoice => {
-            let old_vc = peer.info.read().voice_channel;
             let updated = {
                 let mut info = peer.info.write();
                 info.voice_channel = None;
@@ -343,12 +319,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
                 info.streaming = None;
                 info.clone()
             };
-            state.active_trees.remove(&peer.id);
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
-            if let Some(prev) = old_vc {
-                state.broadcast_channel_endpoints(prev);
-                state.recompute_channel_trees(prev);
-            }
         }
         ClientMsg::UpdateVoiceState {
             muted,
@@ -369,27 +340,20 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
         }
         ClientMsg::StartStream { mut config } => {
             config.clamp();
-            let (updated, vc) = {
+            let updated = {
                 let mut info = peer.info.write();
                 info.streaming = Some(config);
-                (info.clone(), info.voice_channel)
+                info.clone()
             };
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
-            if let Some(cid) = vc {
-                state.recompute_channel_trees(cid);
-            }
         }
         ClientMsg::StopStream => {
-            let (updated, vc) = {
+            let updated = {
                 let mut info = peer.info.write();
                 info.streaming = None;
-                (info.clone(), info.voice_channel)
+                info.clone()
             };
-            state.active_trees.remove(&peer.id);
             state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
-            if let Some(cid) = vc {
-                state.recompute_channel_trees(cid);
-            }
         }
         ClientMsg::UpdateSubscription {
             target_user_id,
@@ -400,23 +364,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             audio.clamp();
             peer.subscriptions
                 .write()
-                .insert(target_user_id, Subscription {
-                    video: video.clone(),
-                    audio: audio.clone(),
-                });
-            // Mirror subscription to voice channel so P2P client micro-SFU relays filter temporal FPS!
-            if let Some(cid) = peer.info.read().voice_channel {
-                state.broadcast_voice_channel(
-                    cid,
-                    ServerMsg::SubscriptionMirrored {
-                        subscriber_id: peer.id,
-                        target_user_id,
-                        video,
-                        audio,
-                    },
-                    Some(peer.id),
-                );
-            }
+                .insert(target_user_id, Subscription { video, audio });
         }
         ClientMsg::RequestKeyframe {
             target_user_id,
@@ -480,57 +428,10 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
         ClientMsg::SetServerEcho { enabled } => {
             peer.echo_enabled.store(enabled, Ordering::Relaxed);
         }
-        ClientMsg::AnnounceP2p {
-            local_addrs,
-            p2p_cert_pin,
-            mut network,
-        } => {
-            network.clamp();
-            *peer.local_addrs.write() = local_addrs;
-            *peer.p2p_cert_pin.write() = p2p_cert_pin;
-            let (updated, vc) = {
-                let mut info = peer.info.write();
-                info.network = network;
-                (info.clone(), info.voice_channel)
-            };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
-            if let Some(cid) = vc {
-                state.broadcast_channel_endpoints(cid);
-                state.coordinate_channel_punches(cid);
-                state.recompute_channel_trees(cid);
-            }
-        }
-        ClientMsg::ReportP2pLinks { direct_peers, .. } => {
-            let new_set: HashSet<UserId> = direct_peers.into_iter().filter(|&id| id != peer.id).collect();
-            let changed = {
-                let mut cur = peer.direct_peers.write();
-                if *cur != new_set {
-                    *cur = new_set;
-                    true
-                } else {
-                    false
-                }
-            };
-            if changed {
-                if let Some(cid) = peer.info.read().voice_channel {
-                    state.recompute_channel_trees(cid);
-                }
-            }
-        }
-        ClientMsg::RequestPunch { target_user_id } => {
-            if let Some(target) = state.peers.get(&target_user_id) {
-                if *peer.p2p_cert_pin.read() != [0u8; 32] && *target.p2p_cert_pin.read() != [0u8; 32] {
-                    peer.send_ctrl(ServerMsg::PunchNow {
-                        peer: target.endpoint_info(),
-                        initiator: peer.id < target.id,
-                    });
-                    target.send_ctrl(ServerMsg::PunchNow {
-                        peer: peer.endpoint_info(),
-                        initiator: target.id < peer.id,
-                    });
-                }
-            }
-        }
+        // Legacy P2P messages from pre-v0.4.0 clients: harmlessly ignored during auto-update.
+        ClientMsg::AnnounceP2p { .. }
+        | ClientMsg::ReportP2pLinks { .. }
+        | ClientMsg::RequestPunch { .. } => {}
     }
 }
 

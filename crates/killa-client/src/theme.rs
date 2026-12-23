@@ -991,103 +991,7 @@ pub fn format_quota_bytes(bytes: u64) -> String {
     }
 }
 
-/// Big flashy pulsing warning banner used when P2P peer features are disabled,
-/// missing on a friend's client, or falling back to emergency VPS relay.
-pub fn draw_flashy_warning_banner(
-    ui: &mut egui::Ui,
-    ctx: &egui::Context,
-    title: &str,
-    body: &str,
-    pal: &KillaPalette,
-    action_label: Option<&str>,
-) -> bool {
-    let t = ctx.input(|i| i.time) as f32;
-    let pulse = 0.5 + 0.5 * (t * 5.8).sin();
-    ctx.request_repaint_after(std::time::Duration::from_millis(60));
-
-    let border_col = Color32::from_rgb(
-        (225.0 + 28.0 * pulse) as u8,
-        (36.0 + 132.0 * pulse) as u8,
-        36,
-    );
-    let bg_col = if pal.is_light {
-        Color32::from_rgb(255, (238.0 + 8.0 * pulse) as u8, 232)
-    } else {
-        Color32::from_rgb((42.0 + 18.0 * pulse) as u8, 16, 18)
-    };
-    let title_col = if pal.is_light {
-        Color32::from_rgb(168, 28, 24)
-    } else {
-        Color32::from_rgb(255, 224, 102)
-    };
-    let body_col = if pal.is_light {
-        Color32::from_rgb(66, 26, 26)
-    } else {
-        Color32::from_rgb(245, 236, 236)
-    };
-    let mut clicked = false;
-
-    egui::Frame::new()
-        .fill(bg_col)
-        .stroke(Stroke::new(1.5, border_col))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(16, 11))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
-                let ip = ui.painter();
-                ip.circle_filled(icon_rect.center(), 16.0, border_col);
-                ip.text(
-                    icon_rect.center(),
-                    Align2::CENTER_CENTER,
-                    "!",
-                    FontId::proportional(20.0),
-                    Color32::from_rgb(18, 10, 10),
-                );
-                ui.add_space(6.0);
-                let reserved_right = if action_label.is_some() { 166.0 } else { 8.0 };
-                let text_max_w = (ui.available_width() - reserved_right).max(160.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width(text_max_w);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(title)
-                                .size(13.5)
-                                .strong()
-                                .color(title_col),
-                        )
-                        .wrap(),
-                    );
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(body).size(11.5).color(body_col))
-                            .wrap(),
-                    );
-                });
-                if let Some(lbl) = action_label {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            egui::RichText::new(lbl)
-                                .size(12.0)
-                                .strong()
-                                .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
-                        )
-                        .fill(pal.accent)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(146.0, 32.0));
-                        if ui.add(btn).clicked() {
-                            clicked = true;
-                        }
-                    });
-                }
-            });
-        });
-
-    clicked
-}
-
-/// Compact modern 200 GB monthly VPS egress quota card with hover breakdown.
+/// Compact modern monthly VPS egress quota card with hover breakdown.
 pub fn draw_quota_bar(
     ui: &mut egui::Ui,
     stats: &killa_protocol::ServerStats,
@@ -1096,7 +1000,7 @@ pub fn draw_quota_bar(
     let quota = if stats.month_quota_bytes > 0 {
         stats.month_quota_bytes
     } else {
-        200 * 1024 * 1024 * 1024
+        10240 * 1024 * 1024 * 1024
     };
     let used = stats.month_egress_bytes;
     let frac = (used as f64 / quota as f64).clamp(0.0, 1.0) as f32;

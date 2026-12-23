@@ -1,6 +1,5 @@
 pub mod db;
 pub mod handler;
-pub mod p2p_coord;
 pub mod sfu;
 pub mod state;
 pub mod tls;
@@ -29,8 +28,6 @@ pub struct ServerConfigOpts {
     pub invite_token: Option<String>,
     pub max_upload_mb: u64,
     pub egress_quota_gb: u64,
-    /// Max FPS for server-relayed streams (15–30, default 30; 0 = unlimited for benchmarks).
-    pub server_relay_max_fps: u32,
     /// Optional GitHub `owner/repo` advertised to clients for auto-updates.
     pub update_repo: String,
 }
@@ -69,7 +66,6 @@ pub async fn start_server(opts: ServerConfigOpts) -> Result<RunningServer> {
         token.clone(),
         opts.max_upload_mb,
         quota_bytes,
-        opts.server_relay_max_fps,
         opts.update_repo,
         db,
     );

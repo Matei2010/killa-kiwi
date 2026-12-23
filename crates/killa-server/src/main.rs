@@ -36,12 +36,8 @@ struct Args {
     max_upload_mb: u64,
 
     /// Monthly egress quota limit tracked persistently in SQLite (GiB).
-    #[arg(long, default_value_t = 200)]
+    #[arg(long, default_value_t = 10240)]
     egress_quota_gb: u64,
-
-    /// Max FPS allowed for server-relayed video streams (15–30, or 0 for unlimited).
-    #[arg(long, default_value_t = 30)]
-    server_relay_max_fps: u32,
 
     /// Optional GitHub `owner/repo` advertised to clients for GitHub Releases auto-updates.
     #[arg(long, default_value = "")]
@@ -68,25 +64,17 @@ async fn main() -> Result<()> {
         invite_token: args.invite_token,
         max_upload_mb: args.max_upload_mb,
         egress_quota_gb: args.egress_quota_gb,
-        server_relay_max_fps: args.server_relay_max_fps,
         update_repo: args.update_repo.clone(),
     })
     .await?;
 
     println!();
     println!("==============================================================");
-    println!("  KILLA KIWI SERVER ONLINE  (P2P Signaling + Emergency Relay)");
+    println!("  KILLA KIWI SERVER ONLINE  (Zero-Transcode 120fps QUIC SFU)");
     println!("  Listening UDP : {}", running.local_addr);
     println!("  Max Upload    : {} MiB", args.max_upload_mb);
     println!("  Egress Quota  : {} GiB / month (persistent SQLite)", args.egress_quota_gb);
-    if args.server_relay_max_fps == 0 {
-        println!("  Server Relay  : ALWAYS ON (unlimited FPS)");
-    } else {
-        println!(
-            "  Server Relay  : ALWAYS ON (capped 480p @ <= {} FPS)",
-            args.server_relay_max_fps.clamp(15, 30)
-        );
-    }
+    println!("  Video Relay   : UNLIMITED (Full Native Resolution & FPS)");
     println!("  Invite Link   : {}", running.invite.format_url());
     println!("==============================================================");
     println!("Share the Invite Link above with up to 6+ friends. Press Ctrl+C to stop.");

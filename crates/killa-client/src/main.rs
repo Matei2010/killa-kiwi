@@ -1,7 +1,6 @@
 mod app;
 mod media_bridge;
 mod net;
-mod p2p;
 mod theme;
 mod ui;
 mod updater;
@@ -31,10 +30,6 @@ struct Args {
     #[arg(long)]
     screenshot: Option<PathBuf>,
 
-    /// Preview the flashy P2P warning banner without altering saved prefs.
-    #[arg(long)]
-    preview_warning: bool,
-
     /// Preview the connected Stage & Sidebar layout for UI verification.
     #[arg(long)]
     preview_stage: bool,
@@ -58,10 +53,6 @@ struct Args {
     /// Automatically start streaming Monitor 1 after joining voice (used for live tests).
     #[arg(long)]
     auto_stream: bool,
-
-    /// Force `p2p_enabled = false` in memory without altering saved prefs (tests 480p server relay).
-    #[arg(long)]
-    force_server_relay: bool,
 
     /// Switch to Stage, wait until a remote peer decodes >=5 frames into a GPU texture (max 15s), capture PNG, and exit.
     #[arg(long)]
@@ -228,14 +219,12 @@ fn main() -> eframe::Result<()> {
         auto_name: args.name.clone(),
         smoke_test: args.smoke_test,
         screenshot_path: args.screenshot.clone(),
-        preview_warning: args.preview_warning,
         preview_stage: args.preview_stage,
         preview_tab: args.preview_tab.clone(),
         preview_theme,
         log_file_path: log_path,
         auto_join_voice: args.auto_join_voice,
         auto_stream: args.auto_stream,
-        force_server_relay: args.force_server_relay,
         wait_for_video_screenshot: args.wait_for_video_screenshot.clone(),
         exit_after_secs: args.exit_after_secs,
     };

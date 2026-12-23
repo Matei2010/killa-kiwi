@@ -16,10 +16,9 @@ use std::time::Instant;
 
 use crate::media_bridge::MediaBridge;
 use crate::net::{derive_bootstrap_room_cipher, spawn_client, NetCommand, NetEvent, NetHandle};
-use crate::p2p::{run_p2p_self_check, P2pSelfCheck};
 use crate::theme::{
-    card_shadow, draw_flashy_warning_banner, draw_update_banner, format_quota_bytes,
-    install_system_fallback_fonts, segmented_button, segmented_pill_frame, KillaPalette,
+    card_shadow, draw_update_banner, install_system_fallback_fonts, segmented_button,
+    segmented_pill_frame, KillaPalette,
 };
 use crate::ui::settings::SettingsTab;
 use crate::updater::{UpdateState, UpdaterHandle, DEFAULT_UPDATE_REPO};
@@ -29,7 +28,6 @@ struct ClientPrefs {
     username: String,
     invite_input: String,
     theme: ThemePreset,
-    network_cfg: NetworkConfig,
     #[serde(default)]
     update_repo: String,
 }
@@ -61,14 +59,12 @@ pub struct LaunchOptions {
     pub auto_name: Option<String>,
     pub smoke_test: bool,
     pub screenshot_path: Option<PathBuf>,
-    pub preview_warning: bool,
     pub preview_stage: bool,
     pub preview_tab: Option<String>,
     pub preview_theme: Option<ThemePreset>,
     pub log_file_path: PathBuf,
     pub auto_join_voice: bool,
     pub auto_stream: bool,
-    pub force_server_relay: bool,
     pub wait_for_video_screenshot: Option<PathBuf>,
     pub exit_after_secs: Option<u64>,
 }
@@ -115,8 +111,6 @@ pub struct KillaApp {
     pub media: MediaBridge,
     pub audio_sender: AudioSenderConfig,
     pub video_sender: VideoSenderConfig,
-    pub network_cfg: NetworkConfig,
-    pub p2p_self_check: P2pSelfCheck,
     pub audio_rx_cfgs: HashMap<UserId, AudioReceiverConfig>,
     pub video_rx_cfgs: HashMap<UserId, VideoReceiverConfig>,
     pub selected_peer_for_settings: Option<UserId>,
@@ -179,14 +173,12 @@ impl KillaApp {
             auto_name,
             smoke_test,
             screenshot_path,
-            preview_warning,
             preview_stage,
             preview_tab,
             preview_theme,
             log_file_path,
             auto_join_voice,
             auto_stream,
-            force_server_relay,
             wait_for_video_screenshot,
             exit_after_secs,
         } = opts;
@@ -197,15 +189,13 @@ impl KillaApp {
             .expect("tokio runtime");
 
         let saved = load_prefs();
-        let persist_prefs = !preview_warning
-            && !preview_stage
+        let persist_prefs = !preview_stage
             && preview_tab.is_none()
             && preview_theme.is_none()
             && !smoke_test
             && screenshot_path.is_none()
             && !auto_join_voice
             && !auto_stream
-            && !force_server_relay
             && wait_for_video_screenshot.is_none()
             && exit_after_secs.is_none();
         let update_repo = saved
@@ -252,13 +242,6 @@ impl KillaApp {
         let initial_invite = auto_invite
             .or_else(|| saved.as_ref().map(|p| p.invite_input.clone()))
             .unwrap_or_default();
-        let mut initial_network_cfg = saved
-            .as_ref()
-            .map(|p| p.network_cfg.clone())
-            .unwrap_or_default();
-        if preview_warning || force_server_relay {
-            initial_network_cfg.p2p_enabled = false;
-        }
         if !update_repo.trim().is_empty()
             && !smoke_test
             && screenshot_path.is_none()
@@ -302,8 +285,6 @@ impl KillaApp {
             media,
             audio_sender: AudioSenderConfig::default(),
             video_sender: VideoSenderConfig::default(),
-            network_cfg: initial_network_cfg,
-            p2p_self_check: run_p2p_self_check(),
             audio_rx_cfgs: HashMap::new(),
             video_rx_cfgs: HashMap::new(),
             selected_peer_for_settings: None,
@@ -392,7 +373,7 @@ impl KillaApp {
                         channel_id: 1,
                         author_id: 1,
                         author_name: app.username.clone(),
-                        content: "P2P direct link is up — 0 MB server egress used!".into(),
+                        content: "120fps QUIC SFU is silky smooth — 10 TB quota!".into(),
                         encrypted: false,
                         timestamp_unix_ms: now_ms - 45_000,
                         edited: false,
@@ -451,7 +432,7 @@ impl KillaApp {
             );
             app.server_stats.month_key = "2026-12".into();
             app.server_stats.month_egress_bytes = 79 * 1024 * 1024;
-            app.server_stats.month_quota_bytes = 200 * 1024 * 1024 * 1024;
+            app.server_stats.month_quota_bytes = 10240 * 1024 * 1024 * 1024;
         } else if should_auto_connect {
             app.connect_from_input();
         }
@@ -484,7 +465,6 @@ impl KillaApp {
             username: self.username.clone(),
             invite_input: self.invite_input.clone(),
             theme: self.theme,
-            network_cfg: self.network_cfg.clone(),
             update_repo: self.update_repo.clone(),
         };
         if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
@@ -509,47 +489,6 @@ impl KillaApp {
         }
     }
 
-    pub fn push_network_config(&mut self) {
-        self.network_cfg.clamp();
-        self.save_prefs();
-        if let Some(net) = &self.net {
-            *net.p2p.network.write() = self.network_cfg.clone();
-            let my_id = self.my_user_id.unwrap_or(0);
-            let local = net
-                .p2p
-                .known_endpoints
-                .get(&my_id)
-                .map(|e| e.local_addrs.clone())
-                .unwrap_or_default();
-            let pin = net
-                .p2p
-                .known_endpoints
-                .get(&my_id)
-                .map(|e| e.cert_pin)
-                .unwrap_or([0u8; 32]);
-            net.send_ctrl(ClientMsg::AnnounceP2p {
-                local_addrs: local,
-                p2p_cert_pin: pin,
-                network: self.network_cfg.clone(),
-            });
-        }
-    }
-
-    pub fn missing_p2p_peers(&self) -> Vec<String> {
-        let my_id = self.my_user_id.unwrap_or(0);
-        self.users
-            .iter()
-            .filter(|u| u.id != my_id && (!u.network.p2p_enabled || !u.network.allow_p2p_relay))
-            .map(|u| {
-                if !u.network.p2p_enabled {
-                    format!("{} (P2P OFF)", u.name)
-                } else {
-                    format!("{} (no relay)", u.name)
-                }
-            })
-            .collect()
-    }
-
     pub fn connect_from_input(&mut self) {
         let trimmed = self.invite_input.trim().to_string();
         self.invite_input = trimmed.clone();
@@ -565,14 +504,13 @@ impl KillaApp {
                     self.identity_keys.public_bytes(),
                     self.media.hw_caps.clone(),
                     self.my_accent,
-                    self.network_cfg.clone(),
                     self.media.incoming_dgram_sender(),
                 );
                 self.media.set_dgram_sender(handle.dgram_tx.clone());
                 self.sync_media_runtime();
                 self.active_invite = Some(invite);
                 self.net = Some(handle);
-                self.push_toast("Connecting via zero-port-forward P2P QUIC...");
+                self.push_toast("Connecting via QUIC SFU...");
             }
             Err(e) => {
                 self.status_error = Some(format!("Invalid invite link: {e}"));
@@ -591,8 +529,7 @@ impl KillaApp {
             data_dir,
             invite_token: None,
             max_upload_mb: 100,
-            egress_quota_gb: 200,
-            server_relay_max_fps: 30,
+            egress_quota_gb: 10240,
             update_repo: String::new(),
         };
         match self.rt.block_on(killa_server::start_server(opts)) {
@@ -713,8 +650,7 @@ impl KillaApp {
         } else {
             None
         };
-        let p2p_arc = self.net.as_ref().map(|n| n.p2p.clone());
-        match self.media.start_streaming(my_id, source, &self.video_sender, cipher, p2p_arc) {
+        match self.media.start_streaming(my_id, source, &self.video_sender, cipher) {
             Ok(backend) => {
                 self.is_streaming = true;
                 self.video_sender.active_backend = backend.clone();
@@ -1225,78 +1161,6 @@ impl eframe::App for KillaApp {
                     let pal = self.palette();
                     let update_repo = self.effective_update_repo();
                     draw_update_banner(ui, &self.updater, &update_repo, &pal);
-                    // Big flashy P2P warning banner at the top of the workspace whenever P2P is missing/off/fallback!
-                    let quota_used = format_quota_bytes(self.server_stats.month_egress_bytes);
-                    let quota_max = (self.server_stats.month_quota_bytes.max(200 * 1024 * 1024 * 1024)) as f64
-                        / (1024.0 * 1024.0 * 1024.0);
-                    if !self.network_cfg.p2p_enabled {
-                        if draw_flashy_warning_banner(
-                            ui,
-                            &ctx,
-                            "P2P DISABLED — SERVER RELAY ACTIVE (CAPPED 480p @ 15–30 FPS)!",
-                            &format!(
-                                "Streams are still enabled via the VPS server, automatically capped to 480p (15–30 FPS, ~850 kbps) to save your 200 GB quota ({quota_used} / {quota_max:.0} GB used). Enable P2P for 1080p/120fps!"
-                            ),
-                            &pal,
-                            Some("⚡ ENABLE P2P NOW"),
-                        ) {
-                            self.network_cfg.p2p_enabled = true;
-                            self.network_cfg.allow_p2p_relay = true;
-                            self.push_network_config();
-                            self.push_toast("P2P peer features & 1x relay enabled!");
-                        }
-                        ui.add_space(8.0);
-                    } else if !self.p2p_self_check.ok {
-                        if draw_flashy_warning_banner(
-                            ui,
-                            &ctx,
-                            "P2P NETWORK CHECK FAILED — MISSING PEER CAPABILITY!",
-                            &self.p2p_self_check.detail.clone(),
-                            &pal,
-                            Some("↻ RECHECK P2P"),
-                        ) {
-                            self.p2p_self_check = run_p2p_self_check();
-                        }
-                        ui.add_space(8.0);
-                    } else {
-                        let missing = self.missing_p2p_peers();
-                        let emg = self
-                            .net
-                            .as_ref()
-                            .is_some_and(|n| n.p2p.summary_snapshot().emergency_active);
-                        if !missing.is_empty() || emg {
-                            let body = if !missing.is_empty() {
-                                format!(
-                                    "Peers missing full P2P features: {} · Emergency VPS relay may consume your 200 GB quota ({quota_used} / {quota_max:.0} GB used).",
-                                    missing.join(", ")
-                                )
-                            } else {
-                                format!(
-                                    "One or more peers fell back to Emergency VPS Relay (strict NAT/CGNAT). Current VPS egress: {quota_used} / {quota_max:.0} GB."
-                                )
-                            };
-                            if draw_flashy_warning_banner(
-                                ui,
-                                &ctx,
-                                "WARNING: PEER(S) MISSING P2P FEATURES / EMERGENCY RELAY ACTIVE!",
-                                &body,
-                                &pal,
-                                Some("↻ RETRY P2P PUNCH"),
-                            ) {
-                                if let Some(net) = &self.net {
-                                    for u in &self.users {
-                                        if Some(u.id) != self.my_user_id {
-                                            net.send_ctrl(ClientMsg::RequestPunch {
-                                                target_user_id: u.id,
-                                            });
-                                        }
-                                    }
-                                }
-                                self.push_toast("Sent UDP hole-punch retry to peers!");
-                            }
-                            ui.add_space(8.0);
-                        }
-                    }
 
                     match self.active_tab {
                         AppTab::Stage => crate::ui::stage::show(self, ui, &ctx),

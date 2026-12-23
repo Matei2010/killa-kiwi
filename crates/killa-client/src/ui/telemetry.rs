@@ -84,7 +84,10 @@ pub fn show_overlay(app: &KillaApp, ctx: &egui::Context) {
                 pal.accent,
             );
 
-            let q_max = app.server_stats.month_quota_bytes.max(200 * 1024 * 1024 * 1024);
+            let q_max = app
+                .server_stats
+                .month_quota_bytes
+                .max(10240 * 1024 * 1024 * 1024);
             let q_pct = (app.server_stats.month_egress_bytes as f64 / q_max as f64) * 100.0;
             let q_col = if q_pct >= 85.0 {
                 pal.crimson
@@ -95,7 +98,7 @@ pub fn show_overlay(app: &KillaApp, ctx: &egui::Context) {
             };
             row(
                 ui,
-                "200 GB Quota",
+                "VPS Quota",
                 format!(
                     "{} ({q_pct:.2}%)",
                     crate::theme::format_quota_bytes(app.server_stats.month_egress_bytes)
@@ -120,40 +123,6 @@ pub fn show_overlay(app: &KillaApp, ctx: &egui::Context) {
                 format!("{replay_secs:.1}s / 30.0s"),
                 pal.text_dim,
             );
-
-            if let Some(net) = &app.net {
-                let p = net.p2p.summary_snapshot();
-                ui.add_space(4.0);
-                let mode_col = if p.emergency_active {
-                    pal.warn
-                } else {
-                    pal.accent
-                };
-                row(
-                    ui,
-                    "P2P Mesh",
-                    format!(
-                        "{}/{} direct{}",
-                        p.direct_connected,
-                        p.total_other_voice_peers,
-                        if p.emergency_active { " (RELAY)" } else { "" }
-                    ),
-                    mode_col,
-                );
-                if let Some(d) = p.my_hop_depth {
-                    let kids = if p.my_relay_children.is_empty() {
-                        "leaf".to_string()
-                    } else {
-                        format!("{}x relay", p.my_relay_children.len())
-                    };
-                    row(
-                        ui,
-                        "Tree Hop",
-                        format!("hop {d} · {kids} ({} fwd)", p.forwarded_pkts),
-                        pal.text_dim,
-                    );
-                }
-            }
 
             ui.add_space(6.0);
             // Filled-area FPS sparkline

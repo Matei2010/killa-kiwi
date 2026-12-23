@@ -194,19 +194,6 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                 let is_remote = Some(uid) != app.my_user_id;
                 let is_focused = app.focused_stream == Some(uid);
 
-                let is_server_relayed = !app.network_cfg.p2p_enabled
-                    || app.net.as_ref().is_some_and(|n| {
-                        if Some(uid) == app.my_user_id {
-                            n.p2p.needs_server_video_relay()
-                        } else {
-                            let my_id = app.my_user_id.unwrap_or(0);
-                            n.p2p.trees.get(&uid).is_some_and(|t| {
-                                t.parent_of.get(&my_id)
-                                    == Some(&killa_protocol::RelayParent::EmergencyServer)
-                            })
-                        }
-                    });
-
                 egui::Frame::new()
                     .fill(pal.panel)
                     .stroke(Stroke::new(
@@ -321,7 +308,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             let p = ui.painter();
                             let glass_bg = Color32::from_rgba_unmultiplied(10, 12, 14, 195);
 
-                            // Top-left: LIVE + streamer name (+ optional 480p RELAY tag)
+                            // Top-left: LIVE + streamer name
                             let tl_text = format!("LIVE  ·  {uname}");
                             let tl_galley = p.layout_no_wrap(
                                 tl_text,
@@ -343,31 +330,6 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 tl_galley,
                                 Color32::WHITE,
                             );
-
-                            if is_server_relayed {
-                                let relay_txt = "480p RELAY";
-                                let rg = p.layout_no_wrap(
-                                    relay_txt.to_string(),
-                                    egui::FontId::proportional(10.0),
-                                    pal.warn,
-                                );
-                                let r_rect = Rect::from_min_size(
-                                    Pos2::new(tl_rect.right() + 6.0, tl_rect.top()),
-                                    Vec2::new(rg.size().x + 16.0, 24.0),
-                                );
-                                p.rect_filled(r_rect, CornerRadius::same(255), glass_bg);
-                                p.rect_stroke(
-                                    r_rect,
-                                    CornerRadius::same(255),
-                                    Stroke::new(1.0, pal.warn.gamma_multiply(0.55)),
-                                    egui::StrokeKind::Inside,
-                                );
-                                p.galley(
-                                    Pos2::new(r_rect.left() + 8.0, r_rect.center().y - rg.size().y * 0.5),
-                                    rg,
-                                    pal.warn,
-                                );
-                            }
 
                             // Top-right: live FPS / bitrate / codec telemetry chip
                             let stats_txt = if let Some(latest) =

@@ -3,9 +3,9 @@ use bytes::Bytes;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use killa_protocol::{
     sha256_bytes, BlobStreamReq, BlobStreamResp, ClientMsg, HardwareCapabilities, InviteLink,
-    NetworkConfig, RoomCipher, ServerMsg, QUIC_ALPN,
+    RoomCipher, ServerMsg, QUIC_ALPN,
 };
-use quinn::{congestion, ClientConfig, Connection, RecvStream, SendStream, TransportConfig};
+use quinn::{congestion, ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
@@ -14,11 +14,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-use crate::p2p::{
-    build_peer_client_config, create_shared_endpoint, discover_local_addrs,
-    generate_ephemeral_p2p_identity, send_punch_burst, P2pRouter,
-};
 
 #[derive(Debug)]
 struct PinnedCertVerifier {
@@ -143,7 +138,6 @@ pub struct NetHandle {
     pub cmd_tx: Sender<NetCommand>,
     pub ev_rx: Receiver<NetEvent>,
     pub dgram_tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
-    pub p2p: Arc<P2pRouter>,
 }
 
 impl NetHandle {
@@ -185,7 +179,7 @@ pub fn build_pinned_client_config(cert_pin: [u8; 32]) -> Result<ClientConfig> {
     Ok(client_cfg)
 }
 
-/// Spawn a single-socket shared QUIC client + zero-port-forward P2P hole puncher + Micro-SFU.
+/// Spawn a pure QUIC SFU client with SHA-256 certificate pinning and background media datagram I/O.
 pub fn spawn_client(
     rt: &tokio::runtime::Handle,
     invite: InviteLink,
@@ -193,22 +187,20 @@ pub fn spawn_client(
     pubkey: [u8; 32],
     hw_caps: HardwareCapabilities,
     accent_color: [u8; 3],
-    initial_network: NetworkConfig,
     in_dgram_tx: Sender<Bytes>,
 ) -> NetHandle {
     let (cmd_tx, cmd_rx) = unbounded::<NetCommand>();
     let (ev_tx, ev_rx) = unbounded::<NetEvent>();
     let (dgram_tx, mut dgram_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-    let p2p = Arc::new(P2pRouter::default());
-    *p2p.network.write() = initial_network.clone();
-    let p2p_bg = p2p.clone();
 
     rt.spawn(async move {
         let addr_str = format!("{}:{}", invite.host, invite.port);
         let addr: SocketAddr = match addr_str.to_socket_addrs().ok().and_then(|mut it| it.next()) {
             Some(a) => a,
             None => {
-                let _ = ev_tx.send(NetEvent::Disconnected(format!("could not resolve {addr_str}")));
+                let _ = ev_tx.send(NetEvent::Disconnected(format!(
+                    "could not resolve {addr_str}"
+                )));
                 return;
             }
         };
@@ -219,23 +211,13 @@ pub fn spawn_client(
             "0.0.0.0:0".parse().unwrap()
         };
 
-        // Generate ephemeral P2P TLS cert & bind ONE shared UDP socket for server + all P2P peers!
-        let (p2p_server_cfg, p2p_cert_pin) = match generate_ephemeral_p2p_identity() {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = ev_tx.send(NetEvent::Disconnected(format!("P2P TLS init error: {e}")));
-                return;
-            }
-        };
-        let (mut endpoint, punch_sock, local_sock_addr) = match create_shared_endpoint(bind_addr, p2p_server_cfg) {
-            Ok(v) => v,
+        let mut endpoint = match Endpoint::client(bind_addr) {
+            Ok(ep) => ep,
             Err(e) => {
                 let _ = ev_tx.send(NetEvent::Disconnected(format!("UDP socket error: {e}")));
                 return;
             }
         };
-        let local_addrs = discover_local_addrs(local_sock_addr.port());
-        let punch_sock = Arc::new(punch_sock);
 
         let cfg = match build_pinned_client_config(invite.cert_pin) {
             Ok(c) => c,
@@ -260,8 +242,6 @@ pub fn spawn_client(
             }
         };
 
-        *p2p_bg.server_conn.write() = Some(conn.clone());
-
         let (mut send, mut recv) = match conn.open_bi().await {
             Ok(p) => p,
             Err(e) => {
@@ -285,169 +265,17 @@ pub fn spawn_client(
 
         let (ctrl_out_tx, mut ctrl_out_rx) = tokio::sync::mpsc::unbounded_channel::<ClientMsg>();
 
-        // Helper to spawn direct peer datagram reader + Micro-SFU forwarder!
-        let spawn_peer_reader = {
-            let p2p_r = p2p_bg.clone();
-            let in_r = in_dgram_tx.clone();
-            let ctrl_r = ctrl_out_tx.clone();
-            move |peer_id: u32, pconn: Connection| {
-                let p2p_i = p2p_r.clone();
-                let in_i = in_r.clone();
-                let ctrl_i = ctrl_r.clone();
-                p2p_i.direct_conns.insert(peer_id, pconn.clone());
-                tracing::info!(
-                    "P2P DIRECT LINK UP with peer #{peer_id} (remote={}, max_dg={:?})",
-                    pconn.remote_address(),
-                    pconn.max_datagram_size()
-                );
-                let _ = ctrl_i.send(ClientMsg::ReportP2pLinks {
-                    direct_peers: p2p_i.direct_peer_ids(),
-                    peer_rtts_ms: p2p_i.peer_rtts_ms(),
-                });
-                tokio::spawn(async move {
-                    loop {
-                        match pconn.read_datagram().await {
-                            Ok(dg) => {
-                                // Forward IMMEDIATELY to relay tree children BEFORE decoding locally!
-                                p2p_i.forward_if_relay(&dg);
-                                // Push straight to background media RX thread (works while minimized!).
-                                let _ = in_i.try_send(dg);
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    p2p_i.direct_conns.remove(&peer_id);
-                    let _ = ctrl_i.send(ClientMsg::ReportP2pLinks {
-                        direct_peers: p2p_i.direct_peer_ids(),
-                        peer_rtts_ms: p2p_i.peer_rtts_ms(),
-                    });
-                });
-            }
-        };
-
-        // Inbound P2P QUIC acceptor on the SAME shared socket!
-        let accept_ep = endpoint.clone();
-        let accept_spawn = spawn_peer_reader.clone();
-        let accept_task = tokio::spawn(async move {
-            while let Some(incoming) = accept_ep.accept().await {
-                let sp = accept_spawn.clone();
-                tokio::spawn(async move {
-                    if let Ok(pconn) = incoming.await {
-                        if let Some(peer_id) = P2pRouter::recv_peer_hello(&pconn).await {
-                            sp(peer_id, pconn);
-                        }
-                    }
-                });
-            }
-        });
-
-        // Control reader (intercepts P2P signaling directly on the async thread for <5ms punch response!)
+        // Control reader
         let ev_r = ev_tx.clone();
-        let p2p_ctrl = p2p_bg.clone();
-        let ep_punch = endpoint.clone();
-        let psock_punch = punch_sock.clone();
-        let ctrl_punch = ctrl_out_tx.clone();
-        let punch_spawn = spawn_peer_reader.clone();
-        let local_addrs_announce = local_addrs.clone();
         let read_task = tokio::spawn(async move {
             loop {
                 match read_json_frame::<ServerMsg>(&mut recv).await {
                     Ok(msg) => {
-                        match &msg {
-                            ServerMsg::Welcome { user_id, .. } => {
-                                *p2p_ctrl.my_id.write() = Some(*user_id);
-                                let net_cfg = p2p_ctrl.network.read().clone();
-                                let _ = ctrl_punch.send(ClientMsg::AnnounceP2p {
-                                    local_addrs: local_addrs_announce.clone(),
-                                    p2p_cert_pin,
-                                    network: net_cfg,
-                                });
-                            }
-                            ServerMsg::PeerEndpointsUpdated(list) => {
-                                let mut ids = std::collections::HashSet::new();
-                                for ep in list {
-                                    ids.insert(ep.user_id);
-                                    p2p_ctrl.known_endpoints.insert(ep.user_id, ep.clone());
-                                }
-                                tracing::info!("PeerEndpointsUpdated: voice_peers={ids:?}");
-                                *p2p_ctrl.voice_peers.write() = ids;
-                            }
-                            ServerMsg::RelayTreeUpdated(plan) => {
-                                tracing::info!(
-                                    "RelayTreeUpdated: pub=#{} bitrate={} children={:?} emergency={:?}",
-                                    plan.publisher_id,
-                                    plan.stream_bitrate_kbps,
-                                    plan.children_of,
-                                    plan.emergency_peers
-                                );
-                                p2p_ctrl.trees.insert(plan.publisher_id, plan.clone());
-                            }
-                            ServerMsg::SubscriptionMirrored {
-                                subscriber_id,
-                                target_user_id,
-                                video,
-                                ..
-                            } => {
-                                p2p_ctrl
-                                    .mirrored_subs
-                                    .insert((*subscriber_id, *target_user_id), video.clone());
-                            }
-                            ServerMsg::PunchNow { peer, initiator } => {
-                                let peer = peer.clone();
-                                let init = *initiator;
-                                tracing::info!(
-                                    "PunchNow: peer=#{} pub={} local={:?} initiator={init}",
-                                    peer.user_id,
-                                    peer.public_addr,
-                                    peer.local_addrs
-                                );
-                                let p2p_p = p2p_ctrl.clone();
-                                let ep_p = ep_punch.clone();
-                                let ps_p = psock_punch.clone();
-                                let sp_p = punch_spawn.clone();
-                                tokio::spawn(async move {
-                                    if p2p_p.direct_conns.contains_key(&peer.user_id) {
-                                        return;
-                                    }
-                                    let my_id = p2p_p.my_id.read().unwrap_or(0);
-                                    let targets = P2pRouter::candidate_addrs(&peer);
-                                    let targets_bg = targets.clone();
-                                    let ps_bg = ps_p.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        send_punch_burst(&ps_bg, my_id, &targets_bg);
-                                    })
-                                    .await;
-
-                                    if init && !p2p_p.direct_conns.contains_key(&peer.user_id) {
-                                        if let Ok(pcfg) = build_peer_client_config(peer.cert_pin) {
-                                            for target_addr in targets {
-                                                if let Ok(connecting) = ep_p.connect_with(
-                                                    pcfg.clone(),
-                                                    target_addr,
-                                                    "killa-peer.local",
-                                                ) {
-                                                    if let Ok(Ok(pconn)) = tokio::time::timeout(
-                                                        Duration::from_secs(3),
-                                                        connecting,
-                                                    )
-                                                    .await
-                                                    {
-                                                        P2pRouter::send_peer_hello(&pconn, my_id).await;
-                                                        sp_p(peer.user_id, pconn);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                });
-                            }
-                            _ => {}
-                        }
                         let _ = ev_r.send(NetEvent::Control(msg));
                     }
                     Err(e) => {
-                        let _ = ev_r.send(NetEvent::Disconnected(format!("connection closed: {e}")));
+                        let _ =
+                            ev_r.send(NetEvent::Disconnected(format!("connection closed: {e}")));
                         break;
                     }
                 }
@@ -463,7 +291,7 @@ pub fn spawn_client(
             }
         });
 
-        // Server datagram reader (pushes straight to background media RX thread — works while minimized!)
+        // Server datagram reader -> pushes straight to background media RX thread (works while minimized!).
         let in_d = in_dgram_tx.clone();
         let dg_conn_r = conn.clone();
         let dg_read_task = tokio::spawn(async move {
@@ -477,19 +305,18 @@ pub fn spawn_client(
             }
         });
 
-        // Outgoing media router (routes video via 1x relay tree, voice via direct P2P mesh, emergency fallback via server!)
-        let p2p_w = p2p_bg.clone();
+        // Outgoing media sender -> directly to QUIC SFU server!
+        let dg_conn_w = conn.clone();
         let dg_write_task = tokio::spawn(async move {
             while let Some(dg) = dgram_rx.recv().await {
-                p2p_w.route_outgoing(dg);
+                let _ = dg_conn_w.send_datagram(dg);
             }
         });
 
-        // Periodic RTT telemetry & P2P link heartbeat
+        // Periodic RTT telemetry
         let ev_p = ev_tx.clone();
         let p_conn = conn.clone();
         let p_ctrl = ctrl_out_tx.clone();
-        let p2p_ping = p2p_bg.clone();
         let start = Instant::now();
         let ping_task = tokio::spawn(async move {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
@@ -503,12 +330,6 @@ pub fn spawn_client(
                     nonce,
                     client_time_us: start.elapsed().as_micros() as u64,
                 });
-                if nonce % 3 == 0 {
-                    let _ = p_ctrl.send(ClientMsg::ReportP2pLinks {
-                        direct_peers: p2p_ping.direct_peer_ids(),
-                        peer_rtts_ms: p2p_ping.peer_rtts_ms(),
-                    });
-                }
             }
         });
 
@@ -522,7 +343,7 @@ pub fn spawn_client(
                         let _ = ctrl_out_tx.send(m);
                     }
                     NetCommand::SendDatagram(dg) => {
-                        p2p_bg.route_outgoing(dg);
+                        let _ = conn.send_datagram(dg);
                     }
                     NetCommand::UploadFile {
                         attachment_id,
@@ -534,7 +355,9 @@ pub fn spawn_client(
                         let c = conn.clone();
                         let ev = ev_tx.clone();
                         tokio::spawn(async move {
-                            match upload_blob(&c, &attachment_id, &filename, &mime_type, &path).await {
+                            match upload_blob(&c, &attachment_id, &filename, &mime_type, &path)
+                                .await
+                            {
                                 Ok(size_bytes) => {
                                     let _ = ev.send(NetEvent::FileUploaded {
                                         channel_id,
@@ -575,7 +398,8 @@ pub fn spawn_client(
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = ev.send(NetEvent::Toast(format!("SFX upload failed: {e}")));
+                                    let _ =
+                                        ev.send(NetEvent::Toast(format!("SFX upload failed: {e}")));
                                 }
                             }
                         });
@@ -595,7 +419,8 @@ pub fn spawn_client(
                                     });
                                 }
                                 Err(e) => {
-                                    let _ = ev.send(NetEvent::Toast(format!("Download failed: {e}")));
+                                    let _ =
+                                        ev.send(NetEvent::Toast(format!("Download failed: {e}")));
                                 }
                             }
                         });
@@ -608,16 +433,11 @@ pub fn spawn_client(
             }
         }
 
-        accept_task.abort();
         ping_task.abort();
         read_task.abort();
         write_task.abort();
         dg_read_task.abort();
         dg_write_task.abort();
-        for entry in p2p_bg.direct_conns.iter() {
-            entry.value().close(0u32.into(), b"bye");
-        }
-        p2p_bg.direct_conns.clear();
         conn.close(0u32.into(), b"bye");
     });
 
@@ -625,7 +445,6 @@ pub fn spawn_client(
         cmd_tx,
         ev_rx,
         dgram_tx,
-        p2p,
     }
 }
 

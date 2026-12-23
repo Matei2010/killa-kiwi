@@ -27,7 +27,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 for (tab, label) in [
                     (SettingsTab::AudioSender, "Audio"),
-                    (SettingsTab::VideoSender, "Video & P2P"),
+                    (SettingsTab::VideoSender, "Video"),
                     (SettingsTab::Participants, "Participants"),
                     (SettingsTab::Hardware, "GPU & Codecs"),
                     (SettingsTab::SecurityAndTheme, "Security & App"),
@@ -359,7 +359,7 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
 fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
     ui.label(
-        RichText::new("120 FPS Hardware Streaming & P2P")
+        RichText::new("120 FPS Hardware Streaming")
             .size(19.0)
             .strong()
             .color(pal.text),
@@ -570,7 +570,7 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
         toggle_row(
             ui,
             "480p Low Simulcast Layer",
-            Some("For Direct P2P viewers on weaker connections"),
+            Some("Optional low-bandwidth tier for viewers on slow Wi-Fi"),
             &mut app.video_sender.simulcast_low,
             &pal,
         );
@@ -588,94 +588,6 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
             );
         }
     });
-
-    ui.add_space(10.0);
-    section_card(
-        ui,
-        "P2P MESH & 480P SERVER RELAY",
-        Some("Zero port forwarding · server-relayed streams stay enabled and cap at 848×480 @ 15–30 FPS (~850 kbps)."),
-        &pal,
-        |ui| {
-            let mut net_changed = false;
-            net_changed |= toggle_row(
-                ui,
-                "Direct P2P + 1x Streamer Relay Tree",
-                Some("Keeps full 1080p/120fps off your 200 GB VPS quota"),
-                &mut app.network_cfg.p2p_enabled,
-                &pal,
-            );
-            net_changed |= toggle_row(
-                ui,
-                "Allow Relaying Video for Friends",
-                Some("Uncheck for Leaf-Only mode (0 Mbps relay upload)"),
-                &mut app.network_cfg.allow_p2p_relay,
-                &pal,
-            );
-            let mut mbps = (app.network_cfg.upload_budget_kbps / 1000).clamp(2, 200);
-            if ui
-                .add(egui::Slider::new(&mut mbps, 2..=200).text("My Upload Budget (Mbps)"))
-                .changed()
-            {
-                app.network_cfg.upload_budget_kbps = mbps * 1000;
-                net_changed = true;
-            }
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Server Relay FPS Cap")
-                        .size(12.0)
-                        .color(pal.text_dim),
-                );
-                segmented_pill_frame(&pal).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for fps in [15u32, 20, 24, 30] {
-                            if segmented_button(
-                                ui,
-                                &format!("{fps} FPS"),
-                                app.video_sender.server_relay_fps == fps,
-                                &pal,
-                            )
-                            .clicked()
-                            {
-                                app.video_sender.server_relay_fps = fps;
-                                if app.is_streaming {
-                                    if let Some(net) = &app.net {
-                                        net.send_ctrl(killa_protocol::ClientMsg::StartStream {
-                                            config: app.video_sender.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
-            });
-            if net_changed {
-                app.network_cfg.clamp();
-                if let Some(net) = &app.net {
-                    *net.p2p.network.write() = app.network_cfg.clone();
-                    let my_id = app.my_user_id.unwrap_or(0);
-                    let local = net
-                        .p2p
-                        .known_endpoints
-                        .get(&my_id)
-                        .map(|e| e.local_addrs.clone())
-                        .unwrap_or_default();
-                    let pin = net
-                        .p2p
-                        .known_endpoints
-                        .get(&my_id)
-                        .map(|e| e.cert_pin)
-                        .unwrap_or([0u8; 32]);
-                    net.send_ctrl(killa_protocol::ClientMsg::AnnounceP2p {
-                        local_addrs: local,
-                        p2p_cert_pin: pin,
-                        network: app.network_cfg.clone(),
-                    });
-                }
-            }
-        },
-    );
 
     ui.add_space(12.0);
     let btn = egui::Button::new(

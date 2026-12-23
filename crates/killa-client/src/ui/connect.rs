@@ -1,12 +1,10 @@
-use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, Vec2};
+use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 use killa_protocol::ThemePreset;
 
 use crate::app::KillaApp;
-use crate::p2p::run_p2p_self_check;
 use crate::theme::{
-    card_shadow, draw_flashy_warning_banner, draw_killa_logo, draw_update_banner,
-    paint_ambient_backdrop, pill_badge, pill_badge_bordered, preset_short_label,
-    segmented_button, segmented_pill_frame, toggle_switch,
+    card_shadow, draw_killa_logo, draw_update_banner, paint_ambient_backdrop, pill_badge,
+    pill_badge_bordered, preset_short_label, segmented_button, segmented_pill_frame,
 };
 use crate::updater::UpdateState;
 
@@ -136,73 +134,6 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
             draw_update_banner(ui, &app.updater, &update_repo, &pal);
         });
 
-    // Big flashy warning banner if any P2P peer feature is missing or disabled!
-    let p2p_missing = !app.network_cfg.p2p_enabled
-        || !app.network_cfg.allow_p2p_relay
-        || !app.p2p_self_check.ok;
-    if p2p_missing {
-        let (title, body, btn_lbl) = if !app.p2p_self_check.ok {
-            (
-                "CRITICAL: YOUR PC IS MISSING P2P NETWORK SUPPORT",
-                app.p2p_self_check.detail.clone(),
-                "↻ RECHECK P2P",
-            )
-        } else if !app.network_cfg.p2p_enabled {
-            (
-                "PEER-TO-PEER (P2P) FEATURES ARE TURNED OFF",
-                "Without P2P, streams fall back to the VPS server (capped at 480p, 15–30 FPS to protect your 200 GB monthly quota). Turn P2P ON for 1080p/120fps!".to_string(),
-                "ENABLE ALL P2P",
-            )
-        } else {
-            (
-                "P2P RELAYING IS DISABLED (LEAF-ONLY MODE)",
-                "You will not help relay encrypted video for friends — streamers may fall back to the 200 GB VPS emergency relay if nobody else has spare upload.".to_string(),
-                "ENABLE P2P RELAY",
-            )
-        };
-        let ctx = ui.ctx().clone();
-        let clicked = egui::Frame::new()
-            .inner_margin(Margin::symmetric(24, 0))
-            .show(ui, |ui| {
-                draw_flashy_warning_banner(ui, &ctx, title, &body, &pal, Some(btn_lbl))
-            })
-            .inner;
-        if clicked {
-            if !app.p2p_self_check.ok {
-                app.p2p_self_check = run_p2p_self_check();
-            } else {
-                app.network_cfg.p2p_enabled = true;
-                app.network_cfg.allow_p2p_relay = true;
-                app.save_prefs();
-            }
-        }
-    } else {
-        let text = format!("P2P READY · {}", app.p2p_self_check.detail);
-        let text_w = ui
-            .painter()
-            .layout_no_wrap(text.clone(), egui::FontId::proportional(10.0), pal.accent)
-            .size()
-            .x;
-        let pill_w = (text_w + 32.0).min((ui.available_width() - 32.0).max(120.0));
-        let pad = ((ui.available_width() - pill_w) * 0.5).max(0.0);
-        ui.horizontal(|ui| {
-            ui.add_space(pad);
-            egui::Frame::new()
-                .fill(pal.accent_soft)
-                .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.45)))
-                .corner_radius(CornerRadius::same(255))
-                .inner_margin(Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                        ui.painter().circle_filled(dr.center(), 3.2, pal.accent);
-                        ui.label(RichText::new(&text).size(10.0).strong().color(pal.accent));
-                    });
-                });
-        });
-    }
-
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -229,7 +160,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                 draw_killa_logo(ui, &pal, app.theme, false);
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("120FPS P2P + QUIC · 510 KBPS OPUS · E2EE")
+                                    RichText::new("120FPS QUIC SFU · 510 KBPS OPUS · E2EE")
                                         .size(10.5)
                                         .strong()
                                         .color(pal.text_dim),
@@ -390,27 +321,6 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                             .wrap(),
                                         );
                                     });
-                            }
-
-                            ui.add_space(12.0);
-                            let mut prefs_changed = false;
-                            ui.horizontal(|ui| {
-                                prefs_changed |=
-                                    toggle_switch(ui, &mut app.network_cfg.p2p_enabled, &pal)
-                                        .changed();
-                                ui.label(
-                                    RichText::new("Direct P2P").size(12.0).color(pal.text),
-                                );
-                                ui.add_space(14.0);
-                                prefs_changed |=
-                                    toggle_switch(ui, &mut app.network_cfg.allow_p2p_relay, &pal)
-                                        .changed();
-                                ui.label(
-                                    RichText::new("1x Relay Tree").size(12.0).color(pal.text),
-                                );
-                            });
-                            if prefs_changed {
-                                app.save_prefs();
                             }
 
                             ui.add_space(16.0);
