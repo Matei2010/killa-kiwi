@@ -169,7 +169,7 @@ impl Default for ClientPrefs {
             custom_game_override: String::new(),
             master_output_volume: 2.0,
             clip_audio_source: ClipAudioSource::default(),
-            replay_clips_enabled: true,
+            replay_clips_enabled: false,
             clip_length_secs: 30,
             hotkeys: HotkeyConfig::default(),
             auth_email: String::new(),
@@ -514,7 +514,7 @@ impl KillaApp {
         let replay_clips_enabled = saved
             .as_ref()
             .map(|p| p.replay_clips_enabled)
-            .unwrap_or(true);
+            .unwrap_or(false);
         let clip_length_secs = saved
             .as_ref()
             .map(|p| p.clip_length_secs.clamp(5, 180))
@@ -539,9 +539,13 @@ impl KillaApp {
             let mut hq = SavedServer::hq_default();
             hq.session_token = auth_session_token.clone();
             saved_servers.push(hq);
-        } else if !auth_session_token.is_empty() {
+        } else {
             if let Some(hq) = saved_servers.iter_mut().find(|s| s.id == "hq-main") {
-                if hq.session_token.is_empty() {
+                // Keep HQ invite pinned to current live OCI HQ server & cert pin!
+                if hq.invite_url != DEFAULT_VPS_INVITE {
+                    hq.invite_url = DEFAULT_VPS_INVITE.to_string();
+                }
+                if !auth_session_token.is_empty() && hq.session_token.is_empty() {
                     hq.session_token = auth_session_token.clone();
                 }
             }
@@ -636,10 +640,35 @@ impl KillaApp {
             .or_else(|| saved.as_ref().map(|p| p.username.clone()))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "KillaPlayer".into());
-        let initial_invite = auto_invite
+        let raw_initial_invite = auto_invite
             .or_else(|| saved.as_ref().map(|p| p.invite_input.clone()))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_VPS_INVITE.to_string());
+        // Auto-heal stale legacy GCP IPs, ephemeral 127.0.0.1 local-test links, or old OCI cert pins
+        // saved in older prefs.json so nobody gets trapped on the sign-in screen with QUIC connect errors!
+        let initial_invite = if should_auto_connect {
+            raw_initial_invite
+        } else if let Ok(parsed) = InviteLink::parse(raw_initial_invite.trim()) {
+            let is_dead_legacy = matches!(
+                parsed.host.as_str(),
+                "136.71.107.214" | "35.208.49.121" | "127.0.0.1" | "localhost"
+            );
+            let is_stale_hq = parsed.host == "92.5.113.142"
+                && parsed.port == 7777
+                && raw_initial_invite.trim() != DEFAULT_VPS_INVITE;
+            if is_dead_legacy || is_stale_hq {
+                tracing::info!(
+                    "Auto-migrated stale saved invite ({}:{}) -> live Killa Kiwi HQ",
+                    parsed.host,
+                    parsed.port
+                );
+                DEFAULT_VPS_INVITE.to_string()
+            } else {
+                raw_initial_invite
+            }
+        } else {
+            DEFAULT_VPS_INVITE.to_string()
+        };
         if !update_repo.trim().is_empty()
             && !smoke_test
             && screenshot_path.is_none()
@@ -953,6 +982,7 @@ impl KillaApp {
                     decode_errors: 0,
                     waiting_for_keyframe: true,
                     last_codec: Some(killa_protocol::VideoCodec::Hevc),
+                    last_error: None,
                 },
             );
             app.server_stats.month_key = "2026-12".into();
@@ -973,10 +1003,8 @@ impl KillaApp {
         } else if should_auto_connect {
             app.connect_from_input();
         }
-        // Start continuous background replay buffer automatically if enabled (normal interactive launch).
-        if app.persist_prefs && app.replay_clips_enabled {
-            app.sync_replay_recorder();
-        }
+        // Never run background DXGI Desktop Duplication on the Sign-In screen (prevents G-Sync/MPO
+        // flicker before logging in). Background replay starts cleanly once connected on Welcome!
         app
     }
 
@@ -1271,16 +1299,29 @@ impl KillaApp {
         }
     }
 
+    pub fn reset_invite_to_hq(&mut self) {
+        self.invite_input = DEFAULT_VPS_INVITE.to_string();
+        self.status_error = None;
+        self.auth_busy = false;
+        if let Some(old) = self.net.take() {
+            let _ = old.cmd_tx.send(NetCommand::Disconnect);
+        }
+        self.active_invite = None;
+        self.save_prefs();
+        self.push_toast("Reset server link to Killa Kiwi HQ (92.5.113.142:7777).");
+    }
+
     fn send_or_spawn_auth(&mut self, invite: InviteLink, msg: ClientMsg, toast: &str) {
         self.status_error = None;
         self.auth_busy = true;
         self.save_prefs();
         self.room_cipher = Some(derive_bootstrap_room_cipher(&invite));
 
-        let reuse = self
-            .active_invite
-            .as_ref()
-            .is_some_and(|cur| cur.host == invite.host && cur.port == invite.port && cur.token == invite.token);
+        // Only reuse an existing QUIC handle if we are actually connected; never reuse a stale/half-open auth socket!
+        let reuse = self.connected
+            && self.active_invite.as_ref().is_some_and(|cur| {
+                cur.host == invite.host && cur.port == invite.port && cur.token == invite.token
+            });
         if reuse {
             if let Some(net) = &self.net {
                 net.send_ctrl(msg);
@@ -1653,10 +1694,12 @@ impl KillaApp {
         match self.rt.block_on(killa_server::start_server(opts)) {
             Ok(running) => {
                 let url = running.invite.format_url();
+                let prev_invite = self.invite_input.clone();
                 self.invite_input = url;
                 self.local_server_shutdown = Some(running.shutdown_tx);
-                self.save_prefs();
                 self.connect_from_input();
+                // Restore HQ invite in memory/prefs so restarting later never gets stuck on 127.0.0.1!
+                self.invite_input = prev_invite;
                 self.push_toast("Local Killa Kiwi server started on UDP :7777!");
             }
             Err(e) => {
@@ -1667,10 +1710,8 @@ impl KillaApp {
 
     pub fn disconnect(&mut self) {
         self.media.stop_streaming();
+        self.media.stop_background_replay();
         self.is_streaming = false;
-        if self.replay_clips_enabled {
-            self.sync_replay_recorder();
-        }
         if let Some(net) = self.net.take() {
             let _ = net.cmd_tx.send(NetCommand::Disconnect);
         }
@@ -1752,8 +1793,11 @@ impl KillaApp {
     pub fn sync_replay_recorder(&mut self) {
         self.media
             .set_replay_duration_secs(self.clip_length_secs as u64);
-        if !self.replay_clips_enabled {
-            self.media.set_replay_enabled(false);
+        if !self.replay_clips_enabled || !self.connected {
+            self.media.set_replay_enabled(self.replay_clips_enabled);
+            if !self.connected {
+                self.media.stop_background_replay();
+            }
             return;
         }
         let source = self.active_capture_source();
@@ -1764,6 +1808,42 @@ impl KillaApp {
             self.clip_length_secs as u64,
         ) {
             tracing::warn!("Background replay start failed: {e}");
+        }
+    }
+
+    /// Pick the highest-efficiency video codec that BOTH our GPU can encode AND every remote
+    /// viewer in the room has verified decoder support for! Falls back cleanly to universal H.264
+    /// (built into 100% of Windows 10/11 PCs) so no friend ever gets stuck on "Decoding video...".
+    pub fn choose_compatible_auto_codec(&self) -> killa_protocol::VideoCodec {
+        use killa_protocol::VideoCodec;
+        let my_id = self.my_user_id.unwrap_or(0);
+        let remote_peers: Vec<&UserInfo> = self
+            .users
+            .iter()
+            .filter(|u| u.id != my_id)
+            .collect();
+        let all_can_decode = |codec: VideoCodec| -> bool {
+            !remote_peers.is_empty()
+                && remote_peers.iter().all(|u| {
+                    u.hw_caps
+                        .codecs
+                        .iter()
+                        .any(|c| c.codec == codec && (c.hw_decode || c.sw_decode))
+                })
+        };
+        if self.media.hw_caps.supports_hw_encode(VideoCodec::Av1) && all_can_decode(VideoCodec::Av1)
+        {
+            VideoCodec::Av1
+        } else if self.media.hw_caps.supports_hw_encode(VideoCodec::Hevc)
+            && all_can_decode(VideoCodec::Hevc)
+        {
+            VideoCodec::Hevc
+        } else if self.media.hw_caps.codecs.iter().any(|c| {
+            c.codec == VideoCodec::H264 && (c.hw_encode || c.sw_encode)
+        }) {
+            VideoCodec::H264
+        } else {
+            self.media.hw_caps.best_encode_codec()
         }
     }
 
@@ -1802,20 +1882,30 @@ impl KillaApp {
         } else {
             None
         };
+        let mut effective_cfg = self.video_sender.clone();
+        if effective_cfg.codec == killa_protocol::VideoCodec::Auto {
+            effective_cfg.codec = self.choose_compatible_auto_codec();
+            tracing::info!(
+                "VIDEO Auto codec negotiated {:?} for {} remote peers",
+                effective_cfg.codec,
+                self.users.len().saturating_sub(1)
+            );
+        }
         match self.media.start_streaming(
             my_id,
             source,
-            &self.video_sender,
+            &effective_cfg,
             cipher,
             self.clip_audio_source,
         ) {
             Ok(backend) => {
                 self.is_streaming = true;
                 self.video_sender.active_backend = backend.clone();
+                effective_cfg.active_backend = backend.clone();
                 self.active_tab = AppTab::Stage;
                 if let Some(net) = &self.net {
                     net.send_ctrl(ClientMsg::StartStream {
-                        config: self.video_sender.clone(),
+                        config: effective_cfg,
                     });
                 }
                 self.push_toast(format!("LIVE using {backend}!"));
@@ -2294,6 +2384,9 @@ impl KillaApp {
                     self.save_prefs();
                 }
                 self.sync_media_runtime();
+                if self.persist_prefs && self.replay_clips_enabled && !self.is_streaming {
+                    self.sync_replay_recorder();
+                }
                 self.last_presence_sent = None;
                 self.push_presence_if_needed(true);
                 let repo_changed = !update_repo.trim().is_empty()
@@ -2371,6 +2464,33 @@ impl KillaApp {
                 let joined_name = u.name.clone();
                 self.users.push(u);
                 self.hydrate_peer_rx_prefs(joined_id, &joined_name);
+                // If we are currently streaming in Auto mode using AV1/HEVC and the newcomer
+                // doesn't have a decoder for it, seamlessly drop to universal H.264!
+                if self.is_streaming
+                    && self.video_sender.codec == killa_protocol::VideoCodec::Auto
+                {
+                    let active = self.media.active_stream_codec();
+                    let next = self.choose_compatible_auto_codec();
+                    if active != next
+                        && matches!(
+                            active,
+                            killa_protocol::VideoCodec::Av1 | killa_protocol::VideoCodec::Hevc
+                        )
+                    {
+                        tracing::info!(
+                            "Auto-switching live stream {:?} -> {:?} for newcomer '{}'",
+                            active,
+                            next,
+                            joined_name
+                        );
+                        self.toggle_streaming();
+                        self.toggle_streaming();
+                        self.push_toast(format!(
+                            "Switched stream to {} so {joined_name} can watch!",
+                            next.short_name()
+                        ));
+                    }
+                }
             }
             ServerMsg::UserLeft { user_id } => {
                 self.users.retain(|u| u.id != user_id);
@@ -2397,6 +2517,33 @@ impl KillaApp {
                 let joined_name = u.name.clone();
                 self.users.push(u);
                 self.hydrate_peer_rx_prefs(joined_id, &joined_name);
+                // If we are currently streaming in Auto mode using AV1/HEVC and the newcomer
+                // doesn't have a decoder for it, seamlessly drop to universal H.264!
+                if self.is_streaming
+                    && self.video_sender.codec == killa_protocol::VideoCodec::Auto
+                {
+                    let active = self.media.active_stream_codec();
+                    let next = self.choose_compatible_auto_codec();
+                    if active != next
+                        && matches!(
+                            active,
+                            killa_protocol::VideoCodec::Av1 | killa_protocol::VideoCodec::Hevc
+                        )
+                    {
+                        tracing::info!(
+                            "Auto-switching live stream {:?} -> {:?} for newcomer '{}'",
+                            active,
+                            next,
+                            joined_name
+                        );
+                        self.toggle_streaming();
+                        self.toggle_streaming();
+                        self.push_toast(format!(
+                            "Switched stream to {} so {joined_name} can watch!",
+                            next.short_name()
+                        ));
+                    }
+                }
                 }
             }
             ServerMsg::History {
@@ -3254,7 +3401,7 @@ mod prefs_tests {
         assert!((parsed.master_output_volume - 3.5).abs() < 0.001);
         assert_eq!(parsed.auth_session_token, "tok_123");
         // New fields smoothly fall back to sensible defaults!
-        assert!(parsed.replay_clips_enabled);
+        assert!(!parsed.replay_clips_enabled);
         assert_eq!(parsed.clip_length_secs, 30);
         assert!(parsed.e2ee_enabled);
         assert_eq!(parsed.audio_sender.bitrate_kbps, 128);

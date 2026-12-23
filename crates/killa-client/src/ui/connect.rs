@@ -614,11 +614,20 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                 }
                             }
 
-                            // Collapsible Server Invite Link (pre-filled with live Killa Kiwi HQ!)
+                            // Collapsible Server Invite Link (shows actual active host!)
                             ui.add_space(10.0);
+                            let active_host_lbl = killa_protocol::InviteLink::parse(app.invite_input.trim())
+                                .map(|inv| {
+                                    if inv.host == "92.5.113.142" && inv.port == 7777 {
+                                        "SERVER: Killa Kiwi HQ (92.5.113.142:7777)".to_string()
+                                    } else {
+                                        format!("SERVER: {}:{}", inv.host, inv.port)
+                                    }
+                                })
+                                .unwrap_or_else(|_| "SERVER: Invalid invite link".to_string());
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("SERVER: Killa Kiwi HQ (92.5.113.142)")
+                                    RichText::new(active_host_lbl)
                                         .size(10.0)
                                         .color(pal.text_dim),
                                 );
@@ -632,6 +641,11 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                         .clicked()
                                     {
                                         app.show_invite_editor = !app.show_invite_editor;
+                                    }
+                                    if app.show_invite_editor
+                                        && ui.small_button("Reset to HQ").clicked()
+                                    {
+                                        app.reset_invite_to_hq();
                                     }
                                 });
                             });
@@ -696,8 +710,14 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                     });
                             }
 
+                            let mut reset_hq_clicked = false;
                             if let Some(err) = &app.status_error {
                                 ui.add_space(8.0);
+                                let is_conn_err = err.contains("QUIC")
+                                    || err.contains("timed out")
+                                    || err.contains("pin")
+                                    || err.contains("refused")
+                                    || err.contains("resolve");
                                 egui::Frame::new()
                                     .fill(pal.crimson_soft)
                                     .stroke(Stroke::new(1.0, pal.crimson.gamma_multiply(0.5)))
@@ -710,7 +730,16 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                             )
                                             .wrap(),
                                         );
+                                        if is_conn_err {
+                                            ui.add_space(4.0);
+                                            if ui.small_button("Reset to Killa Kiwi HQ Server").clicked() {
+                                                reset_hq_clicked = true;
+                                            }
+                                        }
                                     });
+                            }
+                            if reset_hq_clicked {
+                                app.reset_invite_to_hq();
                             }
 
                             ui.add_space(14.0);

@@ -266,20 +266,27 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 } else if let Some(d) = dbg_opt {
                                     let codec_lbl =
                                         d.last_codec.map(|c| c.short_name()).unwrap_or("?");
-                                    let phase = if d.waiting_for_keyframe {
-                                        "Waiting for keyframe..."
-                                    } else if d.rx_datagrams > 0 {
-                                        "Decoding video..."
+                                    if let Some(err_msg) = &d.last_error {
+                                        (
+                                            format!("Cannot decode {codec_lbl} video"),
+                                            err_msg.clone(),
+                                        )
                                     } else {
-                                        "Waiting for video packets..."
-                                    };
-                                    (
-                                        phase.to_string(),
-                                        format!(
-                                            "{} pkts · {} frames · {} drops · {codec_lbl}  (click to retry)",
-                                            d.rx_datagrams, d.completed_frames, d.dropped_frames
-                                        ),
-                                    )
+                                        let phase = if d.waiting_for_keyframe {
+                                            "Waiting for keyframe..."
+                                        } else if d.rx_datagrams > 0 {
+                                            "Decoding video..."
+                                        } else {
+                                            "Waiting for video packets..."
+                                        };
+                                        (
+                                            phase.to_string(),
+                                            format!(
+                                                "{} pkts · {} frames · {} drops · {codec_lbl}  (click to retry)",
+                                                d.rx_datagrams, d.completed_frames, d.dropped_frames
+                                            ),
+                                        )
+                                    }
                                 } else {
                                     (
                                         format!("Connecting to {uname}'s stream..."),
@@ -301,11 +308,18 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                     egui::FontId::proportional(14.0),
                                     pal.text,
                                 );
-                                p.text(
-                                    rect.center() + Vec2::new(0.0, 26.0),
-                                    Align2::CENTER_CENTER,
+                                let sub_galley = p.layout(
                                     sub,
                                     egui::FontId::proportional(11.0),
+                                    pal.text_dim,
+                                    (rect.width() - 48.0).max(180.0),
+                                );
+                                p.galley(
+                                    Pos2::new(
+                                        rect.center().x - sub_galley.size().x * 0.5,
+                                        rect.center().y + 20.0,
+                                    ),
+                                    sub_galley,
                                     pal.text_dim,
                                 );
                                 if resp.clicked() && is_remote {

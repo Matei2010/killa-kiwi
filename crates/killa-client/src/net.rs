@@ -167,6 +167,10 @@ pub fn build_pinned_client_config(cert_pin: [u8; 32]) -> Result<ClientConfig> {
     let mut client_cfg = ClientConfig::new(Arc::new(quic_crypto));
 
     let mut transport = TransportConfig::default();
+    // Pin initial MTU to 1200 and disable PMTUD so ISP/PPPoE/VPN/router MTU blackholes
+    // never cause QUIC connect timeouts or stalled streams (same fix that solved mobile data!).
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
     transport.keep_alive_interval(Some(Duration::from_secs(4)));
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
     transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
@@ -225,11 +229,23 @@ pub fn spawn_client(
         };
         endpoint.set_default_client_config(cfg);
 
+        tracing::info!("NET connecting QUIC to {addr} (invite host={}:{})", invite.host, invite.port);
         let conn = match endpoint.connect(addr, "killa-kiwi.local") {
-            Ok(connecting) => match connecting.await {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = ev_tx.send(NetEvent::Disconnected(format!("QUIC connect failed: {e}")));
+            Ok(connecting) => match tokio::time::timeout(Duration::from_secs(10), connecting).await {
+                Ok(Ok(c)) => c,
+                Ok(Err(e)) => {
+                    tracing::warn!("NET QUIC connect to {addr} failed: {e}");
+                    let _ = ev_tx.send(NetEvent::Disconnected(format!(
+                        "QUIC connect to {addr} failed: {e}"
+                    )));
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("NET QUIC connect to {addr} timed out after 10s");
+                    let _ = ev_tx.send(NetEvent::Disconnected(format!(
+                        "QUIC connect to {addr} timed out (UDP port {} may be blocked by firewall/router or wrong server IP)",
+                        addr.port()
+                    )));
                     return;
                 }
             },

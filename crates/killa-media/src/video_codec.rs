@@ -79,11 +79,49 @@ pub fn create_encoder(
     })
 }
 
-/// Build the best available video decoder for an incoming stream's codec.
-pub fn create_decoder(codec: VideoCodec, prefer_hw: bool) -> Box<dyn VideoDecoder> {
+/// Probe whether a real Media Foundation decoder can actually activate and negotiate
+/// NV12/I420 output for `codec` on this machine (avoids false positives from uninstalled
+/// Windows Store HEVC/AV1 extensions or stub MFTs).
+pub fn can_decode_codec(codec: VideoCodec, hw: bool) -> bool {
+    if codec == VideoCodec::KillaRaw {
+        return !hw;
+    }
     #[cfg(windows)]
-    if codec != VideoCodec::KillaRaw {
-        let order = if prefer_hw { [true, false] } else { [false, true] };
+    {
+        mf::MfDecoder::new(codec, hw).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (codec, hw);
+        false
+    }
+}
+
+/// Build the best available video decoder for an incoming stream's codec.
+/// NEVER silently falls back a compressed H.264/HEVC/AV1 stream into KillaRawDecoder!
+pub fn create_decoder(codec: VideoCodec, prefer_hw: bool) -> Box<dyn VideoDecoder> {
+    if codec == VideoCodec::KillaRaw {
+        return Box::new(RawDecoderAdapter {
+            inner: KillaRawDecoder::default(),
+        });
+    }
+
+    #[cfg(windows)]
+    {
+        // For H.264 & HEVC, Windows' built-in sync MFT (Microsoft H264/HEVC Video Decoder MFT)
+        // is D3D11/DXVA-accelerated, works with CPU IMFSample buffers without requiring an
+        // IMFDXGIDeviceManager, and never deadlocks on async event queues. Try sync first when
+        // prefer_hw is false, or try requested order while falling back cleanly between HW and SW.
+        let order = if prefer_hw && codec == VideoCodec::Av1 {
+            [true, false]
+        } else if prefer_hw {
+            // Sync MFT first for H.264/HEVC because Microsoft's sync decoder MFT handles
+            // arbitrary CPU samples reliably (vendor async HW decoders often stall without D3D manager).
+            [false, true]
+        } else {
+            [false, true]
+        };
+        let mut last_err = String::new();
         for hw in order {
             match mf::MfDecoder::new(codec, hw) {
                 Ok(dec) => {
@@ -91,15 +129,28 @@ pub fn create_decoder(codec: VideoCodec, prefer_hw: bool) -> Box<dyn VideoDecode
                     return Box::new(dec);
                 }
                 Err(e) => {
-                    tracing::debug!("MfDecoder::new({codec:?}, hw={hw}) failed: {e}");
+                    last_err = e.to_string();
+                    tracing::warn!("MfDecoder::new({codec:?}, hw={hw}) failed: {e}");
                 }
             }
         }
+        return Box::new(UnsupportedDecoderAdapter {
+            codec,
+            reason: format!(
+                "No Windows {} decoder installed ({last_err}). Ask streamer to use Auto/H.264 or install Windows {} Video Extension.",
+                codec.short_name(),
+                codec.short_name()
+            ),
+        });
     }
-    let _ = prefer_hw;
-    Box::new(RawDecoderAdapter {
-        inner: KillaRawDecoder::default(),
-    })
+    #[cfg(not(windows))]
+    {
+        let _ = prefer_hw;
+        Box::new(UnsupportedDecoderAdapter {
+            codec,
+            reason: format!("{} decoding is not supported on this platform.", codec.short_name()),
+        })
+    }
 }
 
 struct RawEncoderAdapter {
@@ -126,6 +177,25 @@ impl VideoEncoder for RawEncoderAdapter {
     }
 
     fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
+}
+
+struct UnsupportedDecoderAdapter {
+    codec: VideoCodec,
+    reason: String,
+}
+
+impl VideoDecoder for UnsupportedDecoderAdapter {
+    fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn backend_name(&self) -> &str {
+        "Missing Codec Decoder"
+    }
+
+    fn decode(&mut self, _packet: &[u8]) -> Result<Option<DecodedVideoFrame>> {
+        anyhow::bail!("{}", self.reason)
+    }
 }
 
 struct RawDecoderAdapter {
@@ -168,7 +238,8 @@ mod mf {
         MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_FLUSH,
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO, MFT_REGISTER_TYPE_INFO,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AVG_BITRATE,
+        MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_MT_AVG_BITRATE,
         MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
         MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC_UNLOCK,
         MF_VERSION, MFSTARTUP_LITE, MF_MT_DEFAULT_STRIDE, MF_MT_MINIMUM_DISPLAY_APERTURE,
@@ -197,9 +268,49 @@ mod mf {
         ((hi as u64) << 32) | (lo as u64)
     }
 
-    /// Scan Annex-B start codes (`00 00 01` / `00 00 00 01`) to detect H.264/HEVC keyframes
+    /// Scan Annex-B start codes (`00 00 01` / `00 00 00 01`) or AV1 OBU headers to detect keyframes
     /// even when a Media Foundation MFT forgets to set `MFSampleExtension_CleanPoint`.
     fn is_annexb_keyframe(codec: VideoCodec, data: &[u8]) -> bool {
+        if codec == VideoCodec::Av1 {
+            // Scan AV1 OBU stream for OBU_SEQUENCE_HEADER (type 1), which precedes every keyframe.
+            let mut pos = 0usize;
+            while pos < data.len() {
+                let hdr = data[pos];
+                pos += 1;
+                if (hdr & 0x80) != 0 {
+                    break; // forbidden bit set
+                }
+                let obu_type = (hdr >> 3) & 0x0F;
+                let has_ext = (hdr & 0x04) != 0;
+                let has_size = (hdr & 0x02) != 0;
+                if obu_type == 1 {
+                    return true;
+                }
+                if has_ext {
+                    if pos >= data.len() {
+                        break;
+                    }
+                    pos += 1;
+                }
+                if has_size {
+                    let mut size = 0usize;
+                    let mut shift = 0u32;
+                    while pos < data.len() && shift < 56 {
+                        let b = data[pos];
+                        pos += 1;
+                        size |= ((b & 0x7F) as usize) << shift;
+                        if (b & 0x80) == 0 {
+                            break;
+                        }
+                        shift += 7;
+                    }
+                    pos = pos.saturating_add(size);
+                } else {
+                    break;
+                }
+            }
+            return false;
+        }
         let len = data.len();
         let mut i = 0usize;
         while i + 4 <= len {
@@ -242,12 +353,12 @@ mod mf {
         false
     }
 
-    unsafe fn activate_mft(
+    unsafe fn enumerate_mfts(
         category: GUID,
         subtype: GUID,
         is_encoder: bool,
         hw: bool,
-    ) -> Result<(IMFTransform, String, bool)> {
+    ) -> Result<Vec<(IMFActivate, String)>> {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
 
@@ -276,32 +387,50 @@ mod mf {
             anyhow::bail!("no MFT found");
         }
         let slice = std::slice::from_raw_parts_mut(acts, count as usize);
-        let mut picked = None;
+        let mut candidates = Vec::with_capacity(count as usize);
         for slot in slice.iter_mut() {
             if let Some(act) = slot.take() {
-                if picked.is_none() {
-                    let mut pwsz = PWSTR::null();
-                    let mut len = 0u32;
-                    let name = if act
-                        .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pwsz, &mut len)
-                        .is_ok()
-                        && !pwsz.is_null()
-                    {
-                        let s = pwsz.to_string().unwrap_or_else(|_| "MFT".into());
-                        CoTaskMemFree(Some(pwsz.0 as *const _));
-                        s
-                    } else {
-                        "MFT".into()
-                    };
-                    picked = Some((act, name));
-                }
+                let mut pwsz = PWSTR::null();
+                let mut len = 0u32;
+                let name = if act
+                    .GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut pwsz, &mut len)
+                    .is_ok()
+                    && !pwsz.is_null()
+                {
+                    let s = pwsz.to_string().unwrap_or_else(|_| "MFT".into());
+                    CoTaskMemFree(Some(pwsz.0 as *const _));
+                    s
+                } else {
+                    "MFT".into()
+                };
+                candidates.push((act, name));
             }
         }
         CoTaskMemFree(Some(acts as *const _));
-        let (act, friendly) = picked.ok_or_else(|| anyhow::anyhow!("MFT activate empty"))?;
-        let transform: IMFTransform = act.ActivateObject()?;
+        if candidates.is_empty() {
+            anyhow::bail!("MFT activate empty");
+        }
+        // On dual-GPU systems (e.g. AMD Ryzen iGPU + NVIDIA RTX dGPU), prefer discrete NVIDIA/AMD/Intel
+        // MFTs in priority order, while still trying every candidate if the first fails!
+        if hw && is_encoder && candidates.len() > 1 {
+            candidates.sort_by_key(|(_, name)| {
+                let l = name.to_ascii_lowercase();
+                if l.contains("nvidia") {
+                    0u8
+                } else if l.contains("amd") {
+                    1u8
+                } else if l.contains("intel") {
+                    2u8
+                } else {
+                    3u8
+                }
+            });
+        }
+        Ok(candidates)
+    }
 
-        // Unlock async MFTs (required for NVENC/AMF/QSV HW MFTs).
+    unsafe fn unlock_mft(act: &IMFActivate, hw: bool) -> Result<(IMFTransform, bool)> {
+        let transform: IMFTransform = act.ActivateObject()?;
         let mut is_async = false;
         if let Ok(attrs) = transform.GetAttributes() {
             if attrs.GetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK).is_ok() || hw {
@@ -310,7 +439,7 @@ mod mf {
                 }
             }
         }
-        Ok((transform, friendly, is_async))
+        Ok((transform, is_async))
     }
 
     pub struct MfEncoder {
@@ -334,80 +463,115 @@ mod mf {
         pub fn new(codec: VideoCodec, width: u32, height: u32, fps: u32, bitrate_kbps: u32, hw: bool) -> Result<Self> {
             let subtype = subtype_for(codec).ok_or_else(|| anyhow::anyhow!("unsupported MF codec"))?;
             unsafe {
-                let (transform, friendly, is_async) =
-                    activate_mft(MFT_CATEGORY_VIDEO_ENCODER, subtype, true, hw)?;
-
-                // Set OUTPUT type first (compressed bitstream).
-                let out_type: IMFMediaType = MFCreateMediaType()?;
-                out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                out_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-                out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;
-                out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
-                out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
-                out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-                out_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?; // progressive
-                if codec == VideoCodec::H264 {
-                    // Main/High profile works best on NVENC/AMF/QSV
-                    let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
+                let candidates = enumerate_mfts(MFT_CATEGORY_VIDEO_ENCODER, subtype, true, hw)?;
+                let mut last_err = anyhow::anyhow!("no working encoder MFT");
+                for (act, friendly) in candidates {
+                    match Self::try_init_candidate(&act, friendly.clone(), codec, subtype, width, height, fps, bitrate_kbps, hw) {
+                        Ok(enc) => return Ok(enc),
+                        Err(e) => {
+                            tracing::debug!("MfEncoder candidate '{friendly}' ({codec:?}, hw={hw}) failed: {e}");
+                            let _ = act.ShutdownObject();
+                            last_err = e;
+                        }
+                    }
                 }
-                transform.SetOutputType(0, &out_type, 0)?;
-
-                // Set INPUT type (NV12).
-                let in_type: IMFMediaType = MFCreateMediaType()?;
-                in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
-                in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
-                in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
-                in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-                in_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
-                transform.SetInputType(0, &in_type, 0)?;
-
-                // Configure ultra-low latency via BOTH IMFAttributes (MF_LOW_LATENCY) and ICodecAPI.
-                if let Ok(attrs) = transform.GetAttributes() {
-                    let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
-                }
-                let codec_api = transform.cast::<ICodecAPI>().ok();
-                if let Some(api) = &codec_api {
-                    let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
-                    let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
-                    let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps.clamp(15, 60)));
-                    let _ = api.SetValue(
-                        &CODECAPI_AV_ENC_COMMON_MEAN_BITRATE,
-                        &VARIANT::from(bitrate_kbps.saturating_mul(1000)),
-                    );
-                }
-
-                let event_gen = if is_async {
-                    transform.cast::<IMFMediaEventGenerator>().ok()
-                } else {
-                    None
-                };
-
-                let out_info: MFT_OUTPUT_STREAM_INFO = transform.GetOutputStreamInfo(0).unwrap_or_default();
-                let provides_samples = (out_info.dwFlags & 0x100) != 0; // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
-                let out_buf_size = out_info.cbSize.max(512 * 1024);
-
-                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-
-                let tag = if hw { "HW" } else { "SW" };
-                let backend_name = format!("{} [{tag}: {friendly}]", codec.short_name());
-
-                Ok(Self {
-                    codec,
-                    backend_name,
-                    transform,
-                    event_gen,
-                    codec_api,
-                    width,
-                    height,
-                    fps,
-                    nv12_buf: Vec::with_capacity((width * height * 3 / 2) as usize),
-                    frame_count: 0,
-                    provides_samples,
-                    out_buf_size,
-                })
+                Err(last_err)
             }
+        }
+
+        unsafe fn try_init_candidate(
+            act: &IMFActivate,
+            friendly: String,
+            codec: VideoCodec,
+            subtype: GUID,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+            hw: bool,
+        ) -> Result<Self> {
+            let (transform, is_async) = unlock_mft(act, hw)?;
+
+            // Set OUTPUT type first (compressed bitstream).
+            let out_type: IMFMediaType = MFCreateMediaType()?;
+            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;
+            out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+            out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+            out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+            out_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?; // progressive
+            if codec == VideoCodec::H264 {
+                let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, 100);
+            }
+            if transform.SetOutputType(0, &out_type, 0).is_err() && codec == VideoCodec::H264 {
+                // Retry without explicit profile if the vendor MFT prefers default profile negotiation.
+                let alt_out: IMFMediaType = MFCreateMediaType()?;
+                alt_out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                alt_out.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+                alt_out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000))?;
+                alt_out.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+                alt_out.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+                alt_out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+                alt_out.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
+                transform.SetOutputType(0, &alt_out, 0)?;
+            }
+
+            // Set INPUT type (NV12).
+            let in_type: IMFMediaType = MFCreateMediaType()?;
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+            in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+            in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+            in_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
+            transform.SetInputType(0, &in_type, 0)?;
+
+            // Configure ultra-low latency via BOTH IMFAttributes (MF_LOW_LATENCY) and ICodecAPI.
+            if let Ok(attrs) = transform.GetAttributes() {
+                let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
+            }
+            let codec_api = transform.cast::<ICodecAPI>().ok();
+            if let Some(api) = &codec_api {
+                let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &VARIANT::from(0u32));
+                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &VARIANT::from(fps.clamp(15, 60)));
+                let _ = api.SetValue(
+                    &CODECAPI_AV_ENC_COMMON_MEAN_BITRATE,
+                    &VARIANT::from(bitrate_kbps.saturating_mul(1000)),
+                );
+            }
+
+            let event_gen = if is_async {
+                transform.cast::<IMFMediaEventGenerator>().ok()
+            } else {
+                None
+            };
+
+            let out_info: MFT_OUTPUT_STREAM_INFO = transform.GetOutputStreamInfo(0).unwrap_or_default();
+            let provides_samples = (out_info.dwFlags & 0x100) != 0; // MFT_OUTPUT_STREAM_PROVIDES_SAMPLES
+            let out_buf_size = out_info.cbSize.max(512 * 1024);
+
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+            let tag = if hw { "HW" } else { "SW" };
+            let backend_name = format!("{} [{tag}: {friendly}]", codec.short_name());
+
+            Ok(Self {
+                codec,
+                backend_name,
+                transform,
+                event_gen,
+                codec_api,
+                width,
+                height,
+                fps,
+                nv12_buf: Vec::with_capacity((width * height * 3 / 2) as usize),
+                frame_count: 0,
+                provides_samples,
+                out_buf_size,
+            })
         }
 
         unsafe fn drain_output(&self) -> Option<(Vec<u8>, bool)> {
@@ -573,64 +737,88 @@ mod mf {
         pub fn new(codec: VideoCodec, hw: bool) -> Result<Self> {
             let subtype = subtype_for(codec).ok_or_else(|| anyhow::anyhow!("unsupported MF decoder codec"))?;
             unsafe {
-                let (transform, friendly, is_async) =
-                    activate_mft(MFT_CATEGORY_VIDEO_DECODER, subtype, false, hw)?;
-
-                let in_type: IMFMediaType = MFCreateMediaType()?;
-                in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-                in_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
-                in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(640, 360))?;
-                in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-                in_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
-                transform
-                    .SetInputType(0, &in_type, 0)
-                    .map_err(|e| anyhow::anyhow!("SetInputType({codec:?}) failed: {e}"))?;
-
-                let (is_i420, stride, width, height, visible_w, visible_h) = Self::negotiate_output(&transform)
-                    .map_err(|e| anyhow::anyhow!("negotiate_output({codec:?}) failed: {e}"))?;
-
-                // Microsoft H.264/HEVC Video Decoder MFT checks MF_LOW_LATENCY on IMFAttributes
-                // (without it, H.264 buffers ~16+ frames before outputting the first frame!).
-                if let Ok(attrs) = transform.GetAttributes() {
-                    let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
+                let candidates = enumerate_mfts(MFT_CATEGORY_VIDEO_DECODER, subtype, false, hw)?;
+                let mut last_err = anyhow::anyhow!("no working decoder MFT");
+                for (act, friendly) in candidates {
+                    match Self::try_init_candidate(&act, friendly.clone(), codec, subtype, hw) {
+                        Ok(dec) => return Ok(dec),
+                        Err(e) => {
+                            tracing::debug!("MfDecoder candidate '{friendly}' ({codec:?}, hw={hw}) failed: {e}");
+                            let _ = act.ShutdownObject();
+                            last_err = e;
+                        }
+                    }
                 }
-                if let Ok(api) = transform.cast::<ICodecAPI>() {
-                    let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
-                }
-
-                let event_gen = if is_async {
-                    transform.cast::<IMFMediaEventGenerator>().ok()
-                } else {
-                    None
-                };
-
-                let out_info = transform.GetOutputStreamInfo(0).unwrap_or_default();
-                let provides_samples = (out_info.dwFlags & 0x100) != 0;
-                let out_buf_size = out_info.cbSize.max(width * height * 2).max(4 * 1024 * 1024);
-
-                let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-
-                let tag = if hw { "HW" } else { "SW" };
-                let backend_name = format!("{} [{tag}: {friendly}]", codec.short_name());
-
-                Ok(Self {
-                    codec,
-                    backend_name,
-                    transform,
-                    event_gen,
-                    width,
-                    height,
-                    visible_w,
-                    visible_h,
-                    stride,
-                    is_i420,
-                    provides_samples,
-                    out_buf_size,
-                    frame_count: 0,
-                })
+                Err(last_err)
             }
+        }
+
+        unsafe fn try_init_candidate(
+            act: &IMFActivate,
+            friendly: String,
+            codec: VideoCodec,
+            subtype: GUID,
+            hw: bool,
+        ) -> Result<Self> {
+            let (transform, is_async) = unlock_mft(act, hw)?;
+
+            let in_type: IMFMediaType = MFCreateMediaType()?;
+            in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            in_type.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+            in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(1920, 1080))?;
+            in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+            in_type.SetUINT32(&MF_MT_INTERLACE_MODE, 2)?;
+            if let Err(first_err) = transform.SetInputType(0, &in_type, 0) {
+                let minimal: IMFMediaType = MFCreateMediaType()?;
+                minimal.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+                minimal.SetGUID(&MF_MT_SUBTYPE, &subtype)?;
+                transform
+                    .SetInputType(0, &minimal, 0)
+                    .map_err(|_| anyhow::anyhow!("SetInputType({codec:?}) failed: {first_err}"))?;
+            }
+
+            let (is_i420, stride, width, height, visible_w, visible_h) = Self::negotiate_output(&transform)
+                .map_err(|e| anyhow::anyhow!("negotiate_output({codec:?}) failed: {e}"))?;
+
+            if let Ok(attrs) = transform.GetAttributes() {
+                let _ = attrs.SetUINT32(&CODECAPI_AV_LOW_LATENCY_MODE, 1);
+            }
+            if let Ok(api) = transform.cast::<ICodecAPI>() {
+                let _ = api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &VARIANT::from(true));
+            }
+
+            let event_gen = if is_async {
+                transform.cast::<IMFMediaEventGenerator>().ok()
+            } else {
+                None
+            };
+
+            let out_info = transform.GetOutputStreamInfo(0).unwrap_or_default();
+            let provides_samples = (out_info.dwFlags & 0x100) != 0;
+            let out_buf_size = out_info.cbSize.max(width * height * 2).max(4 * 1024 * 1024);
+
+            let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+
+            let tag = if hw { "HW" } else { "SW" };
+            let backend_name = format!("{} [{tag}: {friendly}]", codec.short_name());
+
+            Ok(Self {
+                codec,
+                backend_name,
+                transform,
+                event_gen,
+                width,
+                height,
+                visible_w,
+                visible_h,
+                stride,
+                is_i420,
+                provides_samples,
+                out_buf_size,
+                frame_count: 0,
+            })
         }
 
         unsafe fn negotiate_output(transform: &IMFTransform) -> Result<(bool, u32, u32, u32, u32, u32)> {
@@ -776,36 +964,72 @@ mod mf {
                 self.frame_count += 1;
 
                 if let Some(ev_gen) = self.event_gen.clone() {
+                    // Never block indefinitely on GetEvent(0) inside the shared media RX thread!
                     let mut sent = false;
                     let mut last_frame = None;
-                    for _ in 0..8 {
-                        let ev_flags = if sent {
-                            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(1) // MF_EVENT_FLAG_NO_WAIT
-                        } else {
-                            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
-                        };
-                        let Ok(ev) = ev_gen.GetEvent(ev_flags) else {
-                            break;
-                        };
-                        let Ok(ev_type) = ev.GetType() else {
-                            break;
-                        };
-                        if ev_type == METransformNeedInput.0 as u32 && !sent {
-                            let _ = self.transform.ProcessInput(0, &sample, 0);
-                            sent = true;
-                        } else if ev_type == METransformHaveOutput.0 as u32 {
-                            if let Some(f) = self.drain_frame() {
-                                last_frame = Some(f);
+                    for attempt in 0..10 {
+                        match ev_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(1)) {
+                            Ok(ev) => {
+                                if let Ok(ev_type) = ev.GetType() {
+                                    if ev_type == METransformNeedInput.0 as u32 && !sent {
+                                        let _ = self.transform.ProcessInput(0, &sample, 0);
+                                        sent = true;
+                                    } else if ev_type == METransformHaveOutput.0 as u32 {
+                                        if let Some(f) = self.drain_frame() {
+                                            last_frame = Some(f);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                if sent {
+                                    break;
+                                }
+                                if attempt < 4 {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                } else {
+                                    break;
+                                }
                             }
                         }
                     }
                     if !sent {
                         let _ = self.transform.ProcessInput(0, &sample, 0);
                     }
+                    // Also drain any immediately ready output after input.
+                    while let Ok(ev) = ev_gen.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(1)) {
+                        if let Ok(ev_type) = ev.GetType() {
+                            if ev_type == METransformHaveOutput.0 as u32 {
+                                if let Some(f) = self.drain_frame() {
+                                    last_frame = Some(f);
+                                }
+                            }
+                        }
+                    }
                     Ok(last_frame)
                 } else {
-                    self.transform.ProcessInput(0, &sample, 0)?;
-                    Ok(self.drain_frame())
+                    let mut last_frame = None;
+                    if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
+                        if e.code() == MF_E_NOTACCEPTING {
+                            // Drain buffered frames first, then feed this packet!
+                            for _ in 0..8 {
+                                match self.drain_frame() {
+                                    Some(f) => last_frame = Some(f),
+                                    None => break,
+                                }
+                            }
+                            self.transform.ProcessInput(0, &sample, 0)?;
+                        } else {
+                            return Err(e.into());
+                        }
+                    }
+                    for _ in 0..4 {
+                        match self.drain_frame() {
+                            Some(f) => last_frame = Some(f),
+                            None => break,
+                        }
+                    }
+                    Ok(last_frame)
                 }
             }
         }

@@ -143,15 +143,25 @@ fn windows_probe() -> HardwareCapabilities {
             let sw_enc = probe_one(MFT_CATEGORY_VIDEO_ENCODER, subtype, true, false);
             let hw_dec = probe_one(MFT_CATEGORY_VIDEO_DECODER, subtype, false, true);
             let sw_dec = probe_one(MFT_CATEGORY_VIDEO_DECODER, subtype, false, false);
-            let dec_is_hw = hw_dec.is_some() || sw_dec.as_ref().is_some_and(|(_, d3d)| *d3d);
+            // Verify decoder MFTs actually initialize & negotiate NV12/I420 output so we never
+            // advertise uninstalled Windows Store HEVC/AV1 stubs as decodable!
+            let sw_dec_ok = sw_dec.is_some() && crate::video_codec::can_decode_codec(codec, false);
+            let hw_dec_ok = hw_dec.is_some() && crate::video_codec::can_decode_codec(codec, true);
+            let dec_is_hw = hw_dec_ok || (sw_dec_ok && sw_dec.as_ref().is_some_and(|(_, d3d)| *d3d));
             codecs.push(CodecCapability {
                 codec,
                 hw_encode: hw_enc.is_some(),
                 hw_decode: dec_is_hw,
                 sw_encode: sw_enc.is_some(),
-                sw_decode: sw_dec.is_some(),
+                sw_decode: sw_dec_ok,
                 encoder_name: hw_enc.or(sw_enc).map(|(n, _)| n),
-                decoder_name: hw_dec.or(sw_dec).map(|(n, _)| n),
+                decoder_name: if hw_dec_ok {
+                    hw_dec.map(|(n, _)| n)
+                } else if sw_dec_ok {
+                    sw_dec.map(|(n, _)| n)
+                } else {
+                    None
+                },
             });
         }
 

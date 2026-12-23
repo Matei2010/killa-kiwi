@@ -128,43 +128,36 @@ mod win {
         SM_CYCURSOR, SM_CYSCREEN,
     };
 
-    /// Cached rasterized Windows cursor (re-rasterized only when the active `HCURSOR` handle changes).
-    /// Renders onto both a black and a white DIB so 32-bit alpha cursors AND 1-bit XOR cursors
-    /// (like the text I-beam) composite cleanly over both dark and light content with <0.02 ms/frame cost.
-    struct CursorCache {
-        last_hcursor: isize,
+    /// Cached rasterized Windows cursor (keyed by `HCURSOR` handle in a bounded map so hovering
+    /// across Arrow / I-Beam / Hand cursors never re-opens the desktop GDI DC and never stalls DWM!).
+    struct RasterizedCursor {
         hotspot_x: i32,
         hotspot_y: i32,
         w: usize,
         h: usize,
-        /// Premultiplied RGBA bytes `(r, g, b, a)` + `xor_mask` (1 = invert destination pixel).
         rgba: Vec<u8>,
         xor_mask: Vec<u8>,
+    }
+
+    struct CursorCache {
+        entries: std::collections::HashMap<isize, RasterizedCursor>,
     }
 
     impl CursorCache {
         fn new() -> Self {
             Self {
-                last_hcursor: 0,
-                hotspot_x: 0,
-                hotspot_y: 0,
-                w: 0,
-                h: 0,
-                rgba: Vec::new(),
-                xor_mask: Vec::new(),
+                entries: std::collections::HashMap::new(),
             }
         }
 
-        fn rasterize(&mut self, hcur: HCURSOR) {
+        fn rasterize_entry(hcur: HCURSOR) -> Option<RasterizedCursor> {
             unsafe {
                 let mut ii = ICONINFO::default();
                 if GetIconInfo(HICON(hcur.0), &mut ii).is_err() {
-                    self.w = 0;
-                    self.h = 0;
-                    return;
+                    return None;
                 }
-                self.hotspot_x = ii.xHotspot as i32;
-                self.hotspot_y = ii.yHotspot as i32;
+                let hotspot_x = ii.xHotspot as i32;
+                let hotspot_y = ii.yHotspot as i32;
                 if !ii.hbmMask.is_invalid() {
                     let _ = DeleteObject(ii.hbmMask.into());
                 }
@@ -193,7 +186,6 @@ mod win {
                     }
                     let old = SelectObject(hdc_mem, hbm.into());
 
-                    // Pre-fill bitmap via SetDIBits or PatBlt: use WHITE/BLACK via BitBlt/PatBlt.
                     let rop = if bg_byte == 0 {
                         windows::Win32::Graphics::Gdi::BLACKNESS
                     } else {
@@ -246,42 +238,38 @@ mod win {
                 };
 
                 let (Some(on_black), Some(on_white)) = (render_on_bg(0), render_on_bg(255)) else {
-                    self.w = 0;
-                    self.h = 0;
-                    return;
+                    return None;
                 };
 
-                self.w = cw;
-                self.h = ch;
-                self.rgba.resize(cw * ch * 4, 0);
-                self.xor_mask.resize(cw * ch, 0);
+                let mut rgba = vec![0u8; cw * ch * 4];
+                let mut xor_mask = vec![0u8; cw * ch];
 
                 for i in 0..(cw * ch) {
                     let o = i * 4;
-                    // GDI DIB is BGRA
                     let (bb, bg, br) = (on_black[o] as i32, on_black[o + 1] as i32, on_black[o + 2] as i32);
                     let (wb, wg, wr) = (on_white[o] as i32, on_white[o + 1] as i32, on_white[o + 2] as i32);
 
-                    // XOR pixel (e.g. I-beam): renders bright on black and dark on white!
                     if br > wr + 64 || bg > wg + 64 || bb > wb + 64 {
-                        self.xor_mask[i] = 1;
-                        self.rgba[o] = 0;
-                        self.rgba[o + 1] = 0;
-                        self.rgba[o + 2] = 0;
-                        self.rgba[o + 3] = 0;
+                        xor_mask[i] = 1;
                     } else {
-                        self.xor_mask[i] = 0;
                         let a_r = (255 - (wr - br)).clamp(0, 255);
                         let a_g = (255 - (wg - bg)).clamp(0, 255);
                         let a_b = (255 - (wb - bb)).clamp(0, 255);
                         let a = a_r.max(a_g).max(a_b) as u8;
-                        // Premultiplied RGB on black background = exact premultiplied foreground!
-                        self.rgba[o] = br.clamp(0, 255) as u8;
-                        self.rgba[o + 1] = bg.clamp(0, 255) as u8;
-                        self.rgba[o + 2] = bb.clamp(0, 255) as u8;
-                        self.rgba[o + 3] = a;
+                        rgba[o] = br.clamp(0, 255) as u8;
+                        rgba[o + 1] = bg.clamp(0, 255) as u8;
+                        rgba[o + 2] = bb.clamp(0, 255) as u8;
+                        rgba[o + 3] = a;
                     }
                 }
+                Some(RasterizedCursor {
+                    hotspot_x,
+                    hotspot_y,
+                    w: cw,
+                    h: ch,
+                    rgba,
+                    xor_mask,
+                })
             }
         }
 
@@ -324,20 +312,27 @@ mod win {
                 }
 
                 let cur_id = ci.hCursor.0 as isize;
-                if cur_id != self.last_hcursor || self.w == 0 {
-                    self.last_hcursor = cur_id;
-                    self.rasterize(ci.hCursor);
+                if !self.entries.contains_key(&cur_id) {
+                    if self.entries.len() >= 32 {
+                        self.entries.clear();
+                    }
+                    if let Some(rc) = Self::rasterize_entry(ci.hCursor) {
+                        self.entries.insert(cur_id, rc);
+                    }
                 }
-                if self.w == 0 || self.h == 0 {
+                let Some(entry) = self.entries.get(&cur_id) else {
+                    return;
+                };
+                if entry.w == 0 || entry.h == 0 {
                     return;
                 }
 
                 let sx = out_w as f32 / src_w as f32;
                 let sy = out_h as f32 / src_h as f32;
-                let draw_x = ((rel_x - self.hotspot_x) as f32 * sx).round() as i32;
-                let draw_y = ((rel_y - self.hotspot_y) as f32 * sy).round() as i32;
-                let dst_cw = ((self.w as f32 * sx).round() as i32).max(1);
-                let dst_ch = ((self.h as f32 * sy).round() as i32).max(1);
+                let draw_x = ((rel_x - entry.hotspot_x) as f32 * sx).round() as i32;
+                let draw_y = ((rel_y - entry.hotspot_y) as f32 * sy).round() as i32;
+                let dst_cw = ((entry.w as f32 * sx).round() as i32).max(1);
+                let dst_ch = ((entry.h as f32 * sy).round() as i32).max(1);
 
                 let ow = out_w as i32;
                 let oh = out_h as i32;
@@ -346,16 +341,16 @@ mod win {
                     if py < 0 || py >= oh {
                         continue;
                     }
-                    let cy = ((dy as usize) * self.h / (dst_ch as usize)).min(self.h - 1);
+                    let cy = ((dy as usize) * entry.h / (dst_ch as usize)).min(entry.h - 1);
                     for dx in 0..dst_cw {
                         let px = draw_x + dx;
                         if px < 0 || px >= ow {
                             continue;
                         }
-                        let cx = ((dx as usize) * self.w / (dst_cw as usize)).min(self.w - 1);
-                        let ci_idx = cy * self.w + cx;
+                        let cx = ((dx as usize) * entry.w / (dst_cw as usize)).min(entry.w - 1);
+                        let ci_idx = cy * entry.w + cx;
                         let dst_off = ((py as usize) * (out_w as usize) + (px as usize)) * 4;
-                        if self.xor_mask[ci_idx] != 0 {
+                        if entry.xor_mask[ci_idx] != 0 {
                             frame_rgba[dst_off] = 255 - frame_rgba[dst_off];
                             frame_rgba[dst_off + 1] = 255 - frame_rgba[dst_off + 1];
                             frame_rgba[dst_off + 2] = 255 - frame_rgba[dst_off + 2];
@@ -363,25 +358,24 @@ mod win {
                             continue;
                         }
                         let src_off = ci_idx * 4;
-                        let a = self.rgba[src_off + 3] as u32;
+                        let a = entry.rgba[src_off + 3] as u32;
                         if a == 0 {
                             continue;
                         }
                         if a == 255 {
-                            frame_rgba[dst_off] = self.rgba[src_off];
-                            frame_rgba[dst_off + 1] = self.rgba[src_off + 1];
-                            frame_rgba[dst_off + 2] = self.rgba[src_off + 2];
+                            frame_rgba[dst_off] = entry.rgba[src_off];
+                            frame_rgba[dst_off + 1] = entry.rgba[src_off + 1];
+                            frame_rgba[dst_off + 2] = entry.rgba[src_off + 2];
                             frame_rgba[dst_off + 3] = 255;
                         } else {
                             let inv = 255 - a;
-                            // Premultiplied source over opaque destination
-                            let r = (self.rgba[src_off] as u32
+                            let r = (entry.rgba[src_off] as u32
                                 + (frame_rgba[dst_off] as u32 * inv + 127) / 255)
                                 .min(255);
-                            let g = (self.rgba[src_off + 1] as u32
+                            let g = (entry.rgba[src_off + 1] as u32
                                 + (frame_rgba[dst_off + 1] as u32 * inv + 127) / 255)
                                 .min(255);
-                            let b = (self.rgba[src_off + 2] as u32
+                            let b = (entry.rgba[src_off + 2] as u32
                                 + (frame_rgba[dst_off + 2] as u32 * inv + 127) / 255)
                                 .min(255);
                             frame_rgba[dst_off] = r as u8;
@@ -872,6 +866,12 @@ mod win {
                 }
 
                 let res = resource.ok_or_else(|| anyhow::anyhow!("null DXGI resource"))?;
+                // Pointer-only update (LastPresentTime == 0): desktop pixels did NOT change!
+                // Skipping GPU CopyResource + Map here prevents GPU/MPO flicker when moving the mouse.
+                if info.LastPresentTime == 0 {
+                    let _ = self.dupl.ReleaseFrame();
+                    return Ok(None);
+                }
                 let tex: ID3D11Texture2D = match res.cast() {
                     Ok(t) => t,
                     Err(e) => {

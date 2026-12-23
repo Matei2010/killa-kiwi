@@ -47,6 +47,7 @@ pub struct PeerVideoDebug {
     pub decode_errors: u64,
     pub waiting_for_keyframe: bool,
     pub last_codec: Option<VideoCodec>,
+    pub last_error: Option<String>,
 }
 
 struct PeerDecoderState {
@@ -57,6 +58,7 @@ struct PeerDecoderState {
     using_hw: bool,
     got_keyframe: bool,
     keyframes_seen: u32,
+    frames_fed: u32,
     decode_errors: u32,
     fell_back_sw: bool,
     last_key_req: Option<Instant>,
@@ -73,6 +75,7 @@ impl Default for PeerDecoderState {
             using_hw: true,
             got_keyframe: false,
             keyframes_seen: 0,
+            frames_fed: 0,
             decode_errors: 0,
             fell_back_sw: false,
             last_key_req: None,
@@ -83,6 +86,7 @@ impl Default for PeerDecoderState {
 
 pub struct StreamSessionStats {
     pub active_backend: String,
+    pub active_codec: VideoCodec,
     pub sent_fps: f32,
     pub sent_kbps: u32,
     #[allow(dead_code)]
@@ -449,6 +453,7 @@ impl MediaBridge {
                                         st.using_hw = pref_hw;
                                         st.got_keyframe = false;
                                         st.keyframes_seen = 0;
+                                        st.frames_fed = 0;
                                         st.decode_errors = 0;
                                     }
 
@@ -479,6 +484,8 @@ impl MediaBridge {
 
                                     let mut decoded_ok = false;
                                     let mut had_error = false;
+                                    let mut latest_err_msg: Option<String> = None;
+                                    st.frames_fed = st.frames_fed.saturating_add(1);
                                     if let Some(dec) = st.decoder.as_mut() {
                                         match dec.decode(&frame.data) {
                                             Ok(Some(decoded)) => {
@@ -517,29 +524,36 @@ impl MediaBridge {
                                                 had_error = true;
                                                 rx_decode_errs += 1;
                                                 st.decode_errors += 1;
-                                                tracing::debug!("video decode error for peer #{sender_id}: {e}");
+                                                latest_err_msg = Some(e.to_string());
+                                                if st.decode_errors <= 3 || st.decode_errors % 60 == 0 {
+                                                    tracing::warn!("video decode error for peer #{sender_id} ({:?}): {e}", frame.codec);
+                                                }
                                             }
                                         }
                                     }
 
-                                    // Auto-fallback from HW decoder to SW MFT if HW repeatedly errors or produces 0 frames across 3 keyframes!
+                                    // Auto-fallback from HW decoder to SW MFT if HW repeatedly errors or produces 0 frames!
                                     if !decoded_ok
                                         && st.using_hw
                                         && !st.fell_back_sw
                                         && frame.codec != VideoCodec::KillaRaw
-                                        && (st.decode_errors >= 3 || (st.seq == 0 && st.keyframes_seen >= 3))
+                                        && (st.decode_errors >= 3
+                                            || (st.seq == 0
+                                                && (st.keyframes_seen >= 2 || st.frames_fed >= 20)))
                                     {
                                         tracing::warn!(
-                                            "peer #{sender_id}: HW {:?} decoder stalled (errs={}, keys={}), falling back to SW decoder",
+                                            "peer #{sender_id}: HW {:?} decoder stalled (errs={}, keys={}, fed={}), falling back to SW decoder",
                                             frame.codec,
                                             st.decode_errors,
-                                            st.keyframes_seen
+                                            st.keyframes_seen,
+                                            st.frames_fed
                                         );
                                         st.fell_back_sw = true;
                                         st.using_hw = false;
                                         st.last_pref_hw = false;
                                         st.decoder = Some(create_decoder(frame.codec, false));
                                         st.got_keyframe = false;
+                                        st.frames_fed = 0;
                                         st.decode_errors = 0;
                                         st.last_key_req = Some(Instant::now());
                                         let _ = key_tx.try_send((sender_id, false));
@@ -558,8 +572,13 @@ impl MediaBridge {
                                     d.completed_frames = cur_completed;
                                     d.dropped_frames = cur_drops;
                                     d.waiting_for_keyframe = !st.got_keyframe;
-                                    if had_error {
+                                    if decoded_ok {
+                                        d.last_error = None;
+                                    } else if had_error {
                                         d.decode_errors += 1;
+                                        if latest_err_msg.is_some() {
+                                            d.last_error = latest_err_msg;
+                                        }
                                     }
                                 } else if cur_drops > prev_drop {
                                     let should_req = st
@@ -612,6 +631,7 @@ impl MediaBridge {
             force_keyframe: Arc::new(AtomicBool::new(false)),
             stream_stats: Arc::new(RwLock::new(StreamSessionStats {
                 active_backend: "Idle".into(),
+                active_codec: VideoCodec::Auto,
                 sent_fps: 0.0,
                 sent_kbps: 0,
                 replay_secs: 0.0,
@@ -785,6 +805,10 @@ impl MediaBridge {
         )
     }
 
+    pub fn active_stream_codec(&self) -> VideoCodec {
+        self.stream_stats.read().active_codec
+    }
+
     pub fn set_replay_duration_secs(&self, secs: u64) {
         self.replay.lock().set_max_duration_secs(secs);
     }
@@ -845,7 +869,8 @@ impl MediaBridge {
 
         self.stop_background_replay();
 
-        let rec_fps = cfg.fps.clamp(15, 120);
+        // Cap background replay capture to 60 FPS (smooth clips with half the GPU/DWM MPO load).
+        let rec_fps = cfg.fps.clamp(15, 60);
         let (cap_tx, cap_rx) = bounded::<CapturedFrame>(4);
         let capturer = ScreenCapturer::start(
             source.clone(),
@@ -1011,10 +1036,11 @@ impl MediaBridge {
             cfg.fps,
             cfg.bitrate_kbps,
         );
+        let active_codec = hd_encoder.codec();
         let active_backend = hd_encoder.backend_name().to_string();
         let mut low_encoder = if cfg.simulcast_low {
             Some(create_encoder(
-                cfg.codec,
+                active_codec,
                 &self.hw_caps,
                 SERVER_RELAY_MAX_WIDTH,
                 SERVER_RELAY_MAX_HEIGHT,
@@ -1025,7 +1051,7 @@ impl MediaBridge {
             None
         };
         tracing::info!(
-            "VIDEO TX starting: my_id={my_id} {}x{}@{} ({} kbps) simulcast_low={} backend='{active_backend}'",
+            "VIDEO TX starting: my_id={my_id} {}x{}@{} ({} kbps) simulcast_low={} codec={active_codec:?} backend='{active_backend}'",
             cfg.width,
             cfg.height,
             cfg.fps,
@@ -1038,7 +1064,11 @@ impl MediaBridge {
             rb.clear();
             rb.set_dimensions(cfg.width, cfg.height);
         }
-        self.stream_stats.write().active_backend = active_backend.clone();
+        {
+            let mut st = self.stream_stats.write();
+            st.active_backend = active_backend.clone();
+            st.active_codec = active_codec;
+        }
 
         let dgram_tx = self
             .runtime
@@ -1063,6 +1093,7 @@ impl MediaBridge {
                 let mut win_start = Instant::now();
                 let mut win_frames = 0u32;
                 let mut win_bytes = 0u64;
+                let mut last_hd_key = Instant::now() - Duration::from_secs(5);
                 let mut last_low_send = Instant::now() - low_interval;
                 let mut last_low_key_req = Instant::now() - Duration::from_secs(3);
                 let mut last_preview = Instant::now() - Duration::from_millis(100);
@@ -1078,7 +1109,13 @@ impl MediaBridge {
                         continue;
                     };
                     tx_cap_frames += 1;
-                    let want_key = force_key.swap(false, Ordering::Relaxed);
+                    // Force a clean keyframe on viewer request OR every 2 seconds so late joiners
+                    // and brief UDP drops always recover in <=2s!
+                    let periodic_key = last_hd_key.elapsed() >= Duration::from_secs(2);
+                    let want_key = force_key.swap(false, Ordering::Relaxed) || periodic_key;
+                    if want_key {
+                        last_hd_key = Instant::now();
+                    }
 
                     // Crisp local self-preview (~30fps) at native resolution (capped at 1080p for 4K monitors)
                     // so the streamer sees a sharp live preview without extra CPU downscaling overhead.
