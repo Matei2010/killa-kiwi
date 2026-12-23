@@ -11,7 +11,7 @@ import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
-const val ANDROID_APP_VERSION = "0.10.1"
+const val ANDROID_APP_VERSION = "0.11.0"
 private const val GITHUB_REPO = "Matei2010/killa-kiwi"
 
 sealed class AndroidUpdateState {

@@ -6,8 +6,9 @@ use crate::app::KillaApp;
 use crate::hotkeys::{egui_key_to_name, HotkeyAction, HotkeyBinding, HotkeyConfig};
 use crate::media_bridge::ClipAudioSource;
 use crate::theme::{
-    draw_avatar_styled, draw_server_icon_into, pill_badge, preset_label, section_card,
-    segmented_button, segmented_pill_frame, toggle_row, KillaPalette, UiCustomization, UiDensity,
+    draw_avatar_styled, draw_server_icon_into, font_bold, font_semibold, pill_badge, preset_label,
+    section_card, segmented_button, segmented_pill_frame, toggle_row, KillaPalette,
+    UiCustomization, UiDensity,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1196,8 +1197,8 @@ fn show_server_monitor(app: &mut KillaApp, ui: &mut egui::Ui) {
     let mut clear_srv_icon = false;
     section_card(
         ui,
-        "SERVER PROFILE PICTURE",
-        Some("Displayed in everyone's Server Rail and Sidebar Header — syncs live across Desktop & Android."),
+        "Server Profile Picture",
+        Some("Displayed in everyone's server rail and header — synced across Desktop and Android."),
         &pal,
         |ui| {
             ui.horizontal(|ui| {
@@ -1215,22 +1216,21 @@ fn show_server_monitor(app: &mut KillaApp, ui: &mut egui::Ui) {
                     srect,
                     app.server_icon_b64.as_deref(),
                     if initials.is_empty() { "KK" } else { &initials },
-                    pal.panel,
-                    pal.accent,
-                    12,
+                    pal.card,
+                    pal.text,
+                    10,
                 );
                 ui.painter().rect_stroke(
                     srect,
-                    CornerRadius::same(12),
-                    Stroke::new(1.2, pal.border_strong),
+                    CornerRadius::same(10),
+                    Stroke::new(1.0, pal.border_strong),
                     egui::StrokeKind::Inside,
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(&app.server_name)
-                            .strong()
-                            .size(14.0)
+                            .font(font_semibold(14.0))
                             .color(pal.text),
                     );
                     ui.add_space(4.0);
@@ -1238,13 +1238,12 @@ fn show_server_monitor(app: &mut KillaApp, ui: &mut egui::Ui) {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("📷 Upload Server Picture")
-                                        .size(11.5)
-                                        .strong()
+                                    RichText::new("Upload Server Picture")
+                                        .font(font_semibold(11.5))
                                         .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
                                 )
                                 .fill(pal.accent)
-                                .corner_radius(CornerRadius::same(8)),
+                                .corner_radius(CornerRadius::same(6)),
                             )
                             .clicked()
                         {
@@ -1254,13 +1253,13 @@ fn show_server_monitor(app: &mut KillaApp, ui: &mut egui::Ui) {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Remove Picture")
+                                        RichText::new("Remove")
                                             .size(11.5)
-                                            .color(pal.crimson),
+                                            .color(pal.text_dim),
                                     )
-                                    .fill(pal.crimson_soft)
-                                    .stroke(Stroke::new(1.0, pal.crimson.gamma_multiply(0.5)))
-                                    .corner_radius(CornerRadius::same(8)),
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(6)),
                                 )
                                 .clicked()
                         {
@@ -1514,9 +1513,8 @@ fn show_hardware(app: &mut KillaApp, ui: &mut egui::Ui) {
 fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
     ui.label(
-        RichText::new("Profile, Cosmetics, Security & Themes")
-            .size(19.0)
-            .strong()
+        RichText::new("Profile, Cosmetics & Appearance")
+            .font(font_bold(20.0))
             .color(pal.text),
     );
     ui.add_space(10.0);
@@ -1528,8 +1526,8 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     let mut pfp_color_changed = false;
     section_card(
         ui,
-        "PROFILE PICTURE & ICON COSMETICS",
-        Some("Upload your custom avatar and equip an animated icon cosmetic — visible to everyone in chat, voice & Android."),
+        "Profile & Icon Cosmetics",
+        Some("Upload a croppable profile picture and choose an avatar frame — synced across Desktop and Android."),
         &pal,
         |ui| {
             ui.horizontal(|ui| {
@@ -1542,37 +1540,35 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                     32.0,
                     false,
                     Some(app.effective_presence),
-                    pal.card,
+                    pal.panel,
                     &pal,
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(&app.username)
-                            .strong()
-                            .size(15.0)
+                            .font(font_semibold(15.0))
                             .color(pal.text),
                     );
                     ui.label(
                         RichText::new(format!(
-                            "Cosmetic: {}",
+                            "Active frame: {}",
                             app.my_avatar_cosmetic.label()
                         ))
                         .size(11.5)
-                        .color(pal.accent),
+                        .color(pal.text_dim),
                     );
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("📷 Attach Profile Picture")
-                                        .size(11.5)
-                                        .strong()
+                                    RichText::new("Upload Picture")
+                                        .font(font_semibold(11.5))
                                         .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
                                 )
                                 .fill(pal.accent)
-                                .corner_radius(CornerRadius::same(8)),
+                                .corner_radius(CornerRadius::same(6)),
                             )
                             .clicked()
                         {
@@ -1582,19 +1578,19 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                             && ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("Remove Picture")
+                                        RichText::new("Remove")
                                             .size(11.5)
-                                            .color(pal.crimson),
+                                            .color(pal.text_dim),
                                     )
-                                    .fill(pal.crimson_soft)
-                                    .stroke(Stroke::new(1.0, pal.crimson.gamma_multiply(0.5)))
-                                    .corner_radius(CornerRadius::same(8)),
+                                    .fill(pal.card)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(6)),
                                 )
                                 .clicked()
                         {
                             clear_my_pfp = true;
                         }
-                        ui.label(RichText::new("Fallback Color:").size(11.0).color(pal.text_dim));
+                        ui.label(RichText::new("Badge color").size(11.0).color(pal.text_dim));
                         pfp_color_changed |= ui
                             .color_edit_button_srgb(&mut app.ui_custom.avatar_rgb)
                             .changed();
@@ -1604,9 +1600,8 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
 
             ui.add_space(10.0);
             ui.label(
-                RichText::new("CHOOSE ICON COSMETIC")
-                    .size(10.0)
-                    .strong()
+                RichText::new("Icon Frame")
+                    .font(font_semibold(11.0))
                     .color(pal.text_dim),
             );
             ui.add_space(4.0);
@@ -1620,30 +1615,30 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                     for &cos in row {
                         let selected = app.my_avatar_cosmetic == cos;
                         let (card_rect, card_resp) =
-                            ui.allocate_exact_size(Vec2::new(card_w, 86.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(card_w, 84.0), Sense::click());
                         let p = ui.painter();
                         p.rect_filled(
                             card_rect,
-                            CornerRadius::same(12),
+                            CornerRadius::same(8),
                             if selected {
-                                pal.accent_soft
+                                pal.card_hover
                             } else if card_resp.hovered() {
                                 pal.card_hover
                             } else {
-                                pal.panel
+                                pal.card
                             },
                         );
                         p.rect_stroke(
                             card_rect,
-                            CornerRadius::same(12),
+                            CornerRadius::same(8),
                             Stroke::new(
-                                if selected { 1.8 } else { 1.0 },
+                                if selected { 1.5 } else { 1.0 },
                                 if selected { pal.accent } else { pal.border },
                             ),
                             egui::StrokeKind::Inside,
                         );
                         let av_rect = egui::Rect::from_center_size(
-                            egui::Pos2::new(card_rect.center().x, card_rect.top() + 34.0),
+                            egui::Pos2::new(card_rect.center().x, card_rect.top() + 33.0),
                             Vec2::splat(52.0),
                         );
                         let mut child = ui.new_child(
@@ -1659,18 +1654,22 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                             app.my_accent,
                             app.my_avatar_b64.as_deref(),
                             cos,
-                            18.0,
+                            17.5,
                             false,
                             None,
-                            if selected { pal.accent_soft } else { pal.panel },
+                            if selected { pal.card_hover } else { pal.card },
                             &pal,
                         );
                         ui.painter().text(
-                            egui::Pos2::new(card_rect.center().x, card_rect.bottom() - 14.0),
+                            egui::Pos2::new(card_rect.center().x, card_rect.bottom() - 13.0),
                             egui::Align2::CENTER_CENTER,
                             cos.label(),
-                            egui::FontId::proportional(11.0),
-                            if selected { pal.accent } else { pal.text },
+                            if selected {
+                                font_semibold(11.0)
+                            } else {
+                                egui::FontId::proportional(11.0)
+                            },
+                            if selected { pal.text } else { pal.text_dim },
                         );
                         if card_resp.clicked() || av_r.clicked() {
                             chosen_cosmetic = Some(cos);
@@ -1696,7 +1695,7 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     }
     ui.add_space(10.0);
 
-    section_card(ui, "END-TO-END ENCRYPTION (E2EE)", None, &pal, |ui| {
+    section_card(ui, "End-to-End Encryption", None, &pal, |ui| {
         toggle_row(
             ui,
             "Encrypt Voice, 120 FPS Video & Chat",
@@ -1739,8 +1738,8 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     // 8 Built-in + Custom Theme swatch cards
     section_card(
         ui,
-        "UI STYLES & THEMES",
-        Some("Global hotkeys: Ctrl+Shift+M (Mute) · Ctrl+Shift+D (Deafen) · Ctrl+Shift+C (30s Clip)"),
+        "Color Themes",
+        Some("Choose a calibrated dark or light palette, or customize your own below."),
         &pal,
         |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -1748,39 +1747,39 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                     let swatch = KillaPalette::for_preset_with_custom(preset, &app.ui_custom);
                     let sel = app.theme == preset;
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(186.0, 60.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(186.0, 56.0), Sense::click());
                     let p = ui.painter();
                     p.rect_filled(
                         rect,
-                        CornerRadius::same(10),
-                        if sel { pal.accent_soft } else { pal.panel },
+                        CornerRadius::same(8),
+                        if sel { pal.card_hover } else { pal.card },
                     );
                     p.rect_stroke(
                         rect,
-                        CornerRadius::same(10),
+                        CornerRadius::same(8),
                         Stroke::new(
-                            if sel { 1.8 } else { 1.0 },
+                            if sel { 1.5 } else { 1.0 },
                             if sel { pal.accent } else { pal.border },
                         ),
                         egui::StrokeKind::Inside,
                     );
                     let dots = [swatch.bg, swatch.panel, swatch.accent, swatch.crimson];
                     for (i, col) in dots.iter().enumerate() {
-                        let cx = rect.left() + 18.0 + i as f32 * 18.0;
-                        let cy = rect.top() + 20.0;
-                        p.circle_filled(egui::Pos2::new(cx, cy), 6.5, *col);
+                        let cx = rect.left() + 18.0 + i as f32 * 17.0;
+                        let cy = rect.top() + 19.0;
+                        p.circle_filled(egui::Pos2::new(cx, cy), 6.0, *col);
                         p.circle_stroke(
                             egui::Pos2::new(cx, cy),
-                            6.5,
-                            Stroke::new(0.8, Color32::from_white_alpha(40)),
+                            6.0,
+                            Stroke::new(0.8, Color32::from_white_alpha(32)),
                         );
                     }
                     p.text(
-                        egui::Pos2::new(rect.left() + 12.0, rect.bottom() - 15.0),
+                        egui::Pos2::new(rect.left() + 12.0, rect.bottom() - 14.0),
                         egui::Align2::LEFT_CENTER,
                         preset_label(preset),
-                        egui::FontId::proportional(11.5),
-                        if sel { pal.accent } else { pal.text },
+                        if sel { font_semibold(11.5) } else { egui::FontId::proportional(11.5) },
+                        if sel { pal.text } else { pal.text_dim },
                     );
                     if resp.clicked() {
                         app.set_theme(preset, ui.ctx());
@@ -1796,8 +1795,8 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     let mut avatar_changed = false;
     section_card(
         ui,
-        "CUSTOM UI CUSTOMIZATION",
-        Some("Fine-tune colors, corner roundness, density, sidebar width, and your avatar badge."),
+        "Interface Customization",
+        Some("Adjust corner radius, density, sidebar width, and custom colors."),
         &pal,
         |ui| {
             ui_changed |= toggle_row(
@@ -1897,8 +1896,8 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     let mut act_changed = false;
     section_card(
         ui,
-        "PRESENCE, GAME ACTIVITY & SPOTIFY PLUGIN",
-        Some("Read-only Windows game & Spotify detector — anti-cheat safe, zero API key required."),
+        "Presence, Game Activity & Spotify",
+        Some("Read-only local Windows game and Spotify detection — anti-cheat safe, no API key needed."),
         &pal,
         |ui| {
             act_changed |= ui
@@ -1990,7 +1989,7 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
 
     ui.add_space(10.0);
     // Auto-updater & debug log
-    section_card(ui, "AUTO-UPDATER & DIAGNOSTICS", None, &pal, |ui| {
+    section_card(ui, "Updates & Diagnostics", None, &pal, |ui| {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("Installed: v{}", crate::updater::CURRENT_VERSION))

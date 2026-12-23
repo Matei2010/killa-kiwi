@@ -80,23 +80,23 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                     }
                     UpdateState::UpToDate(_) => {
                         let btn = egui::Button::new(
-                            RichText::new("↻ Check Update").size(11.0).color(pal.text),
+                            RichText::new("Check updates").size(11.0).color(pal.text),
                         )
                         .fill(pal.card)
                         .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(255));
+                        .corner_radius(CornerRadius::same(6));
                         if ui.add(btn).clicked() {
                             app.trigger_manual_update_check();
                         }
-                        ui.label(RichText::new("✓ Up to date").size(10.5).color(pal.accent));
+                        ui.label(RichText::new("Up to date").size(10.5).color(pal.text_dim));
                     }
                     UpdateState::Idle => {
                         let btn = egui::Button::new(
-                            RichText::new("↻ Check Update").size(11.0).color(pal.text),
+                            RichText::new("Check updates").size(11.0).color(pal.text),
                         )
                         .fill(pal.card)
                         .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(255));
+                        .corner_radius(CornerRadius::same(6));
                         if ui.add(btn).clicked() {
                             app.trigger_manual_update_check();
                         }
@@ -176,9 +176,8 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                 draw_killa_logo(ui, &pal, app.theme, false);
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new("120FPS QUIC SFU · 510 KBPS OPUS · E2EE")
-                                        .size(10.5)
-                                        .strong()
+                                    RichText::new("Low-latency voice, 120 fps streaming & encrypted chat")
+                                        .size(12.0)
                                         .color(pal.text_dim),
                                 );
                             });

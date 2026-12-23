@@ -5,7 +5,7 @@ use crate::activity::{format_elapsed_since, send_spotify_media_cmd, SpotifyMedia
 use crate::app::{AppTab, KillaApp};
 use crate::theme::{
     draw_avatar_styled, draw_kiwi_emblem, draw_presence_dot, draw_quota_bar,
-    draw_server_icon_into, icon_button, pill_badge, presence_color, UiIcon,
+    draw_server_icon_into, font_semibold, icon_button, pill_badge, presence_color, UiIcon,
 };
 use crate::updater::UpdateState;
 
@@ -73,18 +73,14 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
             let (srect, sresp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
             let sp = ui.painter();
             let fill = if is_active {
-                pal.accent
+                pal.card_hover
             } else if sresp.hovered() {
                 pal.card_hover
             } else {
                 pal.card
             };
             let radius = if is_active { 10 } else { 18 };
-            let text_col = if is_active {
-                if pal.is_light { Color32::WHITE } else { pal.bg }
-            } else {
-                pal.text
-            };
+            let text_col = if is_active { pal.text } else { pal.text_dim };
             draw_server_icon_into(
                 sp,
                 ui.ctx(),
@@ -99,8 +95,8 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
                 srect,
                 CornerRadius::same(radius),
                 Stroke::new(
-                    if is_active { 1.6 } else { 1.0 },
-                    if is_active { pal.accent } else { pal.border },
+                    1.0,
+                    if is_active { pal.border_strong } else { pal.border },
                 ),
                 egui::StrokeKind::Inside,
             );
@@ -109,7 +105,7 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
                     Pos2::new(srect.left() - 9.0, srect.center().y - 10.0),
                     Vec2::new(3.5, 20.0),
                 );
-                sp.rect_filled(bar, CornerRadius::same(255), pal.accent);
+                sp.rect_filled(bar, CornerRadius::same(255), pal.text);
             }
             if is_running_local {
                 let dot = Pos2::new(srect.right() - 4.0, srect.bottom() - 4.0);
@@ -209,21 +205,21 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
         ui.painter().rect_filled(div_rect2, 0, pal.border);
         ui.add_space(6.0);
 
-        // Primary tabs
+        // Primary tabs (restrained neutral active state — Discord / Linear style)
         for (tab, icon, tip) in [
             (AppTab::Stage, UiIcon::Stage, "Live Stage (120 FPS)"),
             (AppTab::Chat, UiIcon::Chat, "Text Chat"),
-            (AppTab::Soundboard, UiIcon::Soundboard, "Soundboard SFX"),
-            (AppTab::Settings, UiIcon::Settings, "Settings, Themes & Plugins"),
+            (AppTab::Soundboard, UiIcon::Soundboard, "Soundboard"),
+            (AppTab::Settings, UiIcon::Settings, "Settings"),
         ] {
             let active = app.active_tab == tab;
             let fill = if active {
-                pal.accent_soft
+                pal.card_hover
             } else {
                 Color32::TRANSPARENT
             };
-            let fg = if active { pal.accent } else { pal.text_dim };
-            let active_bar = if active { Some(pal.accent) } else { None };
+            let fg = if active { pal.text } else { pal.text_dim };
+            let active_bar = if active { Some(pal.text) } else { None };
             let resp = icon_button(
                 ui,
                 icon,
@@ -331,17 +327,17 @@ fn format_activity_line(act: &ActivityInfo, custom_status: &str) -> Option<(Stri
             .map(|ts| format!(" · {}", format_elapsed_since(ts)))
             .unwrap_or_default();
         return Some((
-            format!("🎮 {game}{elapsed}"),
-            Color32::from_rgb(163, 230, 0),
+            format!("Playing {game}{elapsed}"),
+            Color32::from_rgb(138, 178, 122),
         ));
     }
     if act.spotify_playing {
         if let Some(track) = &act.spotify_track {
             let sub = match &act.spotify_artist {
-                Some(a) => format!("🎵 {track} — {a}"),
-                None => format!("🎵 {track}"),
+                Some(a) => format!("Listening: {track} — {a}"),
+                None => format!("Listening: {track}"),
             };
-            return Some((sub, SPOTIFY_GREEN));
+            return Some((sub, Color32::from_rgb(82, 184, 118)));
         }
     }
     if !custom_status.trim().is_empty() {
@@ -409,13 +405,12 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 }
                 ui.label(
                     RichText::new(&app.server_name)
-                        .strong()
-                        .size(14.0)
+                        .font(font_semibold(14.0))
                         .color(pal.text),
                 );
                 if app.e2ee_enabled {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        pill_badge(ui, "E2EE", pal.accent_soft, pal.accent);
+                        pill_badge(ui, "E2EE", pal.card, pal.text_dim);
                     });
                 }
             });
@@ -461,26 +456,24 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
             });
             ui.add_space(3.0);
 
-            // Version + manual Update pill
+            // Version + manual Update button (clean proportional UI text, no monospace)
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("v{}", crate::updater::CURRENT_VERSION))
-                        .monospace()
-                        .size(10.0)
+                        .size(10.5)
                         .color(pal.text_dim),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     match app.updater.state() {
                         UpdateState::Available(rel) => {
                             let btn = egui::Button::new(
-                                RichText::new(format!("⬇ v{}", rel.version))
-                                    .size(10.0)
-                                    .strong()
+                                RichText::new(format!("Update v{}", rel.version))
+                                    .font(font_semibold(10.0))
                                     .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
                             )
                             .fill(pal.accent)
                             .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(255))
+                            .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(0.0, 20.0));
                             if ui.add(btn).clicked() {
                                 app.updater.install_and_restart(rel);
@@ -503,18 +496,17 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             } else {
                                 "Updating...".to_string()
                             };
-                            ui.label(RichText::new(lbl).size(10.0).strong().color(pal.accent));
+                            ui.label(RichText::new(lbl).font(font_semibold(10.0)).color(pal.text));
                         }
                         UpdateState::Error(_) => {
                             let btn = egui::Button::new(
-                                RichText::new("Retry Update")
-                                    .size(10.0)
-                                    .strong()
+                                RichText::new("Retry")
+                                    .font(font_semibold(10.0))
                                     .color(pal.crimson),
                             )
                             .fill(pal.crimson_soft)
                             .stroke(Stroke::new(1.0, pal.crimson))
-                            .corner_radius(CornerRadius::same(255))
+                            .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(0.0, 20.0));
                             if ui.add(btn).clicked() {
                                 app.trigger_manual_update_check();
@@ -522,11 +514,11 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         }
                         UpdateState::Idle | UpdateState::UpToDate(_) => {
                             let btn = egui::Button::new(
-                                RichText::new("↻ Update").size(10.0).color(pal.text_dim),
+                                RichText::new("Check updates").size(10.0).color(pal.text_dim),
                             )
                             .fill(pal.card)
                             .stroke(Stroke::new(1.0, pal.border))
-                            .corner_radius(CornerRadius::same(255))
+                            .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(0.0, 20.0));
                             if ui
                                 .add(btn)

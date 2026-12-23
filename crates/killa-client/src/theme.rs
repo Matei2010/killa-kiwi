@@ -46,15 +46,15 @@ impl Default for UiCustomization {
     fn default() -> Self {
         Self {
             custom_accent_override: false,
-            custom_accent_rgb: [163, 230, 0],
-            custom_bg_rgb: [10, 12, 16],
-            custom_panel_rgb: [18, 22, 30],
-            custom_crimson_rgb: [239, 35, 60],
-            corner_radius: 12,
+            custom_accent_rgb: [107, 191, 71],
+            custom_bg_rgb: [21, 22, 24],
+            custom_panel_rgb: [26, 28, 31],
+            custom_crimson_rgb: [209, 67, 75],
+            corner_radius: 8,
             density: UiDensity::Comfortable,
-            ambient_glow: true,
-            sidebar_width: 252.0,
-            avatar_rgb: [163, 230, 0],
+            ambient_glow: false,
+            sidebar_width: 248.0,
+            avatar_rgb: [107, 191, 71],
         }
     }
 }
@@ -94,150 +94,157 @@ fn shift_rgb(rgb: [u8; 3], delta: i16) -> Color32 {
 impl KillaPalette {
     pub fn for_preset_with_custom(preset: ThemePreset, custom: &UiCustomization) -> Self {
         let mut pal = match preset {
+            // Refined warm charcoal + grounded natural kiwi green (inspired by Linear / Discord)
             ThemePreset::KillaKiwiDark => Self {
-                bg: Color32::from_rgb(10, 12, 13),
-                rail: Color32::from_rgb(14, 17, 19),
-                panel: Color32::from_rgb(18, 22, 25),
-                card: Color32::from_rgb(24, 29, 33),
-                card_hover: Color32::from_rgb(33, 40, 46),
-                border: Color32::from_rgb(38, 46, 53),
-                border_strong: Color32::from_rgb(54, 66, 76),
-                text: Color32::from_rgb(243, 245, 247),
-                text_dim: Color32::from_rgb(142, 154, 164),
-                crimson: Color32::from_rgb(239, 35, 60),
-                crimson_soft: Color32::from_rgba_unmultiplied(239, 35, 60, 36),
-                accent: Color32::from_rgb(163, 230, 0),
-                accent_dim: Color32::from_rgb(61, 87, 8),
-                accent_soft: Color32::from_rgba_unmultiplied(163, 230, 0, 32),
-                warn: Color32::from_rgb(255, 183, 3),
-                warn_soft: Color32::from_rgba_unmultiplied(255, 183, 3, 34),
-                shadow_col: Color32::from_black_alpha(110),
+                bg: Color32::from_rgb(20, 21, 24),
+                rail: Color32::from_rgb(16, 17, 20),
+                panel: Color32::from_rgb(25, 27, 31),
+                card: Color32::from_rgb(33, 36, 41),
+                card_hover: Color32::from_rgb(42, 46, 53),
+                border: Color32::from_rgb(46, 50, 58),
+                border_strong: Color32::from_rgb(63, 68, 79),
+                text: Color32::from_rgb(236, 238, 242),
+                text_dim: Color32::from_rgb(148, 155, 167),
+                crimson: Color32::from_rgb(209, 67, 75),
+                crimson_soft: Color32::from_rgba_unmultiplied(209, 67, 75, 28),
+                accent: Color32::from_rgb(107, 191, 71),
+                accent_dim: Color32::from_rgb(45, 82, 30),
+                accent_soft: Color32::from_rgba_unmultiplied(107, 191, 71, 24),
+                warn: Color32::from_rgb(217, 155, 38),
+                warn_soft: Color32::from_rgba_unmultiplied(217, 155, 38, 26),
+                shadow_col: Color32::from_black_alpha(90),
                 is_light: false,
                 corner_radius: custom.corner_radius,
             },
+            // Clean editorial warm-white paper light theme
             ThemePreset::KillaDryLight => Self {
-                bg: Color32::from_rgb(245, 246, 244),
-                rail: Color32::from_rgb(232, 234, 230),
-                panel: Color32::from_rgb(239, 241, 237),
+                bg: Color32::from_rgb(246, 246, 244),
+                rail: Color32::from_rgb(235, 236, 232),
+                panel: Color32::from_rgb(241, 242, 239),
                 card: Color32::from_rgb(255, 255, 255),
-                card_hover: Color32::from_rgb(242, 244, 240),
-                border: Color32::from_rgb(220, 224, 218),
-                border_strong: Color32::from_rgb(191, 198, 188),
-                text: Color32::from_rgb(20, 24, 22),
-                text_dim: Color32::from_rgb(95, 107, 100),
-                crimson: Color32::from_rgb(220, 38, 38),
-                crimson_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 26),
-                accent: Color32::from_rgb(104, 176, 0),
-                accent_dim: Color32::from_rgb(228, 244, 204),
-                accent_soft: Color32::from_rgba_unmultiplied(111, 184, 0, 28),
-                warn: Color32::from_rgb(217, 119, 6),
-                warn_soft: Color32::from_rgba_unmultiplied(217, 119, 6, 28),
-                shadow_col: Color32::from_black_alpha(26),
+                card_hover: Color32::from_rgb(242, 243, 240),
+                border: Color32::from_rgb(220, 222, 217),
+                border_strong: Color32::from_rgb(194, 198, 191),
+                text: Color32::from_rgb(24, 26, 28),
+                text_dim: Color32::from_rgb(96, 103, 112),
+                crimson: Color32::from_rgb(197, 54, 61),
+                crimson_soft: Color32::from_rgba_unmultiplied(197, 54, 61, 20),
+                accent: Color32::from_rgb(61, 139, 55),
+                accent_dim: Color32::from_rgb(222, 238, 219),
+                accent_soft: Color32::from_rgba_unmultiplied(61, 139, 55, 22),
+                warn: Color32::from_rgb(186, 116, 18),
+                warn_soft: Color32::from_rgba_unmultiplied(186, 116, 18, 22),
+                shadow_col: Color32::from_black_alpha(20),
                 is_light: true,
                 corner_radius: custom.corner_radius,
             },
+            // Warm espresso charcoal + muted amber (no harsh yellow neon)
             ThemePreset::KillaEnergy => Self {
-                bg: Color32::from_rgb(13, 9, 11),
-                rail: Color32::from_rgb(18, 12, 15),
-                panel: Color32::from_rgb(23, 16, 19),
-                card: Color32::from_rgb(33, 22, 27),
-                card_hover: Color32::from_rgb(44, 30, 36),
-                border: Color32::from_rgb(56, 36, 44),
-                border_strong: Color32::from_rgb(82, 51, 63),
-                text: Color32::from_rgb(250, 244, 245),
-                text_dim: Color32::from_rgb(172, 146, 154),
-                crimson: Color32::from_rgb(244, 43, 61),
-                crimson_soft: Color32::from_rgba_unmultiplied(244, 43, 61, 38),
-                accent: Color32::from_rgb(255, 184, 0),
-                accent_dim: Color32::from_rgb(89, 62, 6),
-                accent_soft: Color32::from_rgba_unmultiplied(255, 184, 0, 34),
-                warn: Color32::from_rgb(163, 230, 0),
-                warn_soft: Color32::from_rgba_unmultiplied(163, 230, 0, 32),
-                shadow_col: Color32::from_black_alpha(120),
+                bg: Color32::from_rgb(23, 20, 18),
+                rail: Color32::from_rgb(18, 16, 14),
+                panel: Color32::from_rgb(29, 25, 22),
+                card: Color32::from_rgb(38, 33, 29),
+                card_hover: Color32::from_rgb(48, 42, 37),
+                border: Color32::from_rgb(56, 49, 43),
+                border_strong: Color32::from_rgb(77, 67, 59),
+                text: Color32::from_rgb(241, 237, 233),
+                text_dim: Color32::from_rgb(163, 152, 142),
+                crimson: Color32::from_rgb(204, 69, 74),
+                crimson_soft: Color32::from_rgba_unmultiplied(204, 69, 74, 28),
+                accent: Color32::from_rgb(214, 141, 46),
+                accent_dim: Color32::from_rgb(84, 56, 18),
+                accent_soft: Color32::from_rgba_unmultiplied(214, 141, 46, 26),
+                warn: Color32::from_rgb(122, 186, 86),
+                warn_soft: Color32::from_rgba_unmultiplied(122, 186, 86, 24),
+                shadow_col: Color32::from_black_alpha(95),
                 is_light: false,
                 corner_radius: custom.corner_radius,
             },
+            // Calm cool graphite + refined cobalt-indigo (Discord / Linear vibe, zero Tron cyan)
             ThemePreset::MidnightCyan => Self {
-                bg: Color32::from_rgb(8, 11, 20),
-                rail: Color32::from_rgb(11, 15, 28),
-                panel: Color32::from_rgb(15, 21, 36),
-                card: Color32::from_rgb(21, 29, 48),
-                card_hover: Color32::from_rgb(29, 40, 66),
-                border: Color32::from_rgb(36, 49, 78),
-                border_strong: Color32::from_rgb(56, 76, 118),
-                text: Color32::from_rgb(238, 244, 255),
-                text_dim: Color32::from_rgb(138, 156, 192),
-                crimson: Color32::from_rgb(244, 63, 94),
-                crimson_soft: Color32::from_rgba_unmultiplied(244, 63, 94, 34),
-                accent: Color32::from_rgb(34, 211, 238),
-                accent_dim: Color32::from_rgb(14, 92, 110),
-                accent_soft: Color32::from_rgba_unmultiplied(34, 211, 238, 32),
-                warn: Color32::from_rgb(251, 191, 36),
-                warn_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
-                shadow_col: Color32::from_black_alpha(125),
+                bg: Color32::from_rgb(19, 21, 26),
+                rail: Color32::from_rgb(15, 17, 21),
+                panel: Color32::from_rgb(24, 27, 33),
+                card: Color32::from_rgb(32, 36, 44),
+                card_hover: Color32::from_rgb(41, 46, 56),
+                border: Color32::from_rgb(45, 50, 62),
+                border_strong: Color32::from_rgb(62, 69, 84),
+                text: Color32::from_rgb(235, 238, 245),
+                text_dim: Color32::from_rgb(144, 153, 170),
+                crimson: Color32::from_rgb(212, 81, 94),
+                crimson_soft: Color32::from_rgba_unmultiplied(212, 81, 94, 28),
+                accent: Color32::from_rgb(91, 141, 239),
+                accent_dim: Color32::from_rgb(36, 58, 102),
+                accent_soft: Color32::from_rgba_unmultiplied(91, 141, 239, 26),
+                warn: Color32::from_rgb(220, 166, 54),
+                warn_soft: Color32::from_rgba_unmultiplied(220, 166, 54, 26),
+                shadow_col: Color32::from_black_alpha(95),
                 is_light: false,
                 corner_radius: custom.corner_radius,
             },
+            // Muted oxblood plum-charcoal + rose crimson (no magenta neon)
             ThemePreset::CyberCrimson => Self {
-                bg: Color32::from_rgb(9, 8, 12),
-                rail: Color32::from_rgb(14, 11, 18),
-                panel: Color32::from_rgb(19, 15, 25),
-                card: Color32::from_rgb(27, 20, 34),
-                card_hover: Color32::from_rgb(38, 28, 48),
-                border: Color32::from_rgb(54, 36, 66),
-                border_strong: Color32::from_rgb(84, 52, 100),
-                text: Color32::from_rgb(250, 242, 248),
-                text_dim: Color32::from_rgb(172, 146, 178),
-                crimson: Color32::from_rgb(255, 42, 109),
-                crimson_soft: Color32::from_rgba_unmultiplied(255, 42, 109, 38),
-                accent: Color32::from_rgb(236, 72, 153),
-                accent_dim: Color32::from_rgb(112, 26, 72),
-                accent_soft: Color32::from_rgba_unmultiplied(236, 72, 153, 34),
-                warn: Color32::from_rgb(250, 204, 21),
-                warn_soft: Color32::from_rgba_unmultiplied(250, 204, 21, 32),
-                shadow_col: Color32::from_black_alpha(130),
+                bg: Color32::from_rgb(22, 19, 22),
+                rail: Color32::from_rgb(18, 15, 18),
+                panel: Color32::from_rgb(28, 24, 28),
+                card: Color32::from_rgb(36, 31, 36),
+                card_hover: Color32::from_rgb(46, 39, 46),
+                border: Color32::from_rgb(56, 48, 57),
+                border_strong: Color32::from_rgb(76, 65, 78),
+                text: Color32::from_rgb(240, 235, 239),
+                text_dim: Color32::from_rgb(160, 147, 161),
+                crimson: Color32::from_rgb(214, 69, 80),
+                crimson_soft: Color32::from_rgba_unmultiplied(214, 69, 80, 28),
+                accent: Color32::from_rgb(201, 82, 100),
+                accent_dim: Color32::from_rgb(84, 34, 43),
+                accent_soft: Color32::from_rgba_unmultiplied(201, 82, 100, 26),
+                warn: Color32::from_rgb(217, 165, 58),
+                warn_soft: Color32::from_rgba_unmultiplied(217, 165, 58, 24),
+                shadow_col: Color32::from_black_alpha(95),
                 is_light: false,
                 corner_radius: custom.corner_radius,
             },
+            // Calm Nord-inspired slate + glacier blue
             ThemePreset::NordicFrost => Self {
-                bg: Color32::from_rgb(20, 24, 32),
-                rail: Color32::from_rgb(25, 30, 40),
-                panel: Color32::from_rgb(30, 36, 48),
-                card: Color32::from_rgb(38, 46, 60),
-                card_hover: Color32::from_rgb(47, 57, 74),
-                border: Color32::from_rgb(58, 69, 88),
-                border_strong: Color32::from_rgb(78, 92, 118),
-                text: Color32::from_rgb(236, 239, 244),
-                text_dim: Color32::from_rgb(156, 168, 188),
-                crimson: Color32::from_rgb(191, 97, 106),
-                crimson_soft: Color32::from_rgba_unmultiplied(191, 97, 106, 38),
-                accent: Color32::from_rgb(136, 192, 208),
-                accent_dim: Color32::from_rgb(58, 96, 110),
-                accent_soft: Color32::from_rgba_unmultiplied(136, 192, 208, 34),
-                warn: Color32::from_rgb(235, 203, 139),
-                warn_soft: Color32::from_rgba_unmultiplied(235, 203, 139, 32),
-                shadow_col: Color32::from_black_alpha(100),
+                bg: Color32::from_rgb(26, 30, 38),
+                rail: Color32::from_rgb(21, 25, 32),
+                panel: Color32::from_rgb(32, 37, 47),
+                card: Color32::from_rgb(40, 46, 58),
+                card_hover: Color32::from_rgb(49, 56, 70),
+                border: Color32::from_rgb(55, 63, 78),
+                border_strong: Color32::from_rgb(72, 83, 102),
+                text: Color32::from_rgb(233, 237, 242),
+                text_dim: Color32::from_rgb(152, 163, 180),
+                crimson: Color32::from_rgb(194, 101, 110),
+                crimson_soft: Color32::from_rgba_unmultiplied(194, 101, 110, 28),
+                accent: Color32::from_rgb(118, 168, 194),
+                accent_dim: Color32::from_rgb(46, 72, 88),
+                accent_soft: Color32::from_rgba_unmultiplied(118, 168, 194, 26),
+                warn: Color32::from_rgb(218, 184, 118),
+                warn_soft: Color32::from_rgba_unmultiplied(218, 184, 118, 24),
+                shadow_col: Color32::from_black_alpha(85),
                 is_light: false,
                 corner_radius: custom.corner_radius,
             },
+            // Deep pine-slate + muted eucalyptus sage
             ThemePreset::VaporMint => Self {
-                bg: Color32::from_rgb(12, 14, 18),
-                rail: Color32::from_rgb(16, 19, 26),
-                panel: Color32::from_rgb(21, 25, 34),
-                card: Color32::from_rgb(28, 33, 45),
-                card_hover: Color32::from_rgb(37, 44, 60),
-                border: Color32::from_rgb(46, 56, 74),
-                border_strong: Color32::from_rgb(66, 80, 106),
-                text: Color32::from_rgb(240, 250, 246),
-                text_dim: Color32::from_rgb(144, 168, 164),
-                crimson: Color32::from_rgb(251, 113, 133),
-                crimson_soft: Color32::from_rgba_unmultiplied(251, 113, 133, 36),
-                accent: Color32::from_rgb(52, 211, 153),
-                accent_dim: Color32::from_rgb(20, 96, 70),
-                accent_soft: Color32::from_rgba_unmultiplied(52, 211, 153, 34),
-                warn: Color32::from_rgb(192, 132, 252),
-                warn_soft: Color32::from_rgba_unmultiplied(192, 132, 252, 34),
-                shadow_col: Color32::from_black_alpha(115),
+                bg: Color32::from_rgb(20, 24, 24),
+                rail: Color32::from_rgb(16, 19, 19),
+                panel: Color32::from_rgb(25, 31, 30),
+                card: Color32::from_rgb(33, 40, 39),
+                card_hover: Color32::from_rgb(41, 50, 48),
+                border: Color32::from_rgb(49, 59, 57),
+                border_strong: Color32::from_rgb(66, 80, 77),
+                text: Color32::from_rgb(235, 241, 240),
+                text_dim: Color32::from_rgb(144, 160, 157),
+                crimson: Color32::from_rgb(212, 98, 115),
+                crimson_soft: Color32::from_rgba_unmultiplied(212, 98, 115, 28),
+                accent: Color32::from_rgb(79, 168, 134),
+                accent_dim: Color32::from_rgb(32, 74, 58),
+                accent_soft: Color32::from_rgba_unmultiplied(79, 168, 134, 26),
+                warn: Color32::from_rgb(198, 152, 82),
+                warn_soft: Color32::from_rgba_unmultiplied(198, 152, 82, 24),
+                shadow_col: Color32::from_black_alpha(90),
                 is_light: false,
                 corner_radius: custom.corner_radius,
             },
@@ -418,65 +425,67 @@ pub fn card_shadow(pal: &KillaPalette) -> Shadow {
     }
 }
 
-/// Register crisp static Windows UI & monospace fonts (`segoeui.ttf` + `consola.ttf`)
-/// plus symbol & emoji fallbacks so Unicode glyphs render cleanly with proper weight.
+/// Helper for true bold typography using embedded Plus Jakarta Sans Bold.
+pub fn font_bold(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("bold".into()))
+}
+
+/// Helper for true semibold typography using embedded Plus Jakarta Sans SemiBold.
+pub fn font_semibold(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("semibold".into()))
+}
+
+/// Helper for true medium typography using embedded Plus Jakarta Sans Medium.
+#[allow(dead_code)]
+pub fn font_medium(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("medium".into()))
+}
+
+/// Register embedded static Plus Jakarta Sans (Regular, Medium, SemiBold, Bold) for authentic
+/// optical weight hierarchy, plus Consolas for technical keys/commands and Windows emoji fallbacks.
 pub fn install_system_fallback_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let mut added_any = false;
 
-    // Static Segoe UI as primary Proportional font (avoid variable fonts which ab_glyph renders thin).
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
-        fonts.font_data.insert(
-            "segoe_ui".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        fonts
-            .families
-            .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoe_ui".to_owned());
-        added_any = true;
-    }
+    fonts.font_data.insert(
+        "pjs_regular".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/PlusJakartaSans-Regular.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "pjs_medium".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/PlusJakartaSans-Medium.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "pjs_semibold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/PlusJakartaSans-SemiBold.ttf"
+        ))),
+    );
+    fonts.font_data.insert(
+        "pjs_bold".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/fonts/PlusJakartaSans-Bold.ttf"
+        ))),
+    );
 
-    // Static Segoe UI Semibold named family for crisp headers.
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisb.ttf") {
-        fonts.font_data.insert(
-            "segoe_sb".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        let mut fam = vec!["segoe_sb".to_owned()];
-        if fonts.font_data.contains_key("segoe_ui") {
-            fam.push("segoe_ui".to_owned());
-        }
-        fonts
-            .families
-            .insert(egui::FontFamily::Name("semibold".into()), fam);
-        added_any = true;
-    }
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "pjs_regular".to_owned());
 
-    // Static Consolas as primary Monospace font.
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-        fonts.font_data.insert(
-            "consola".to_owned(),
-            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-        );
-        fonts
-            .families
-            .entry(egui::FontFamily::Monospace)
-            .or_default()
-            .insert(0, "consola".to_owned());
-        added_any = true;
-    }
-
+    let mut fallback_syms: Vec<String> = Vec::new();
     for (key, path) in [
         ("segoe_sym", r"C:\Windows\Fonts\seguisym.ttf"),
         ("segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
     ] {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(
-                key.to_owned(),
-                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-            );
+            fonts
+                .font_data
+                .insert(key.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -487,139 +496,120 @@ pub fn install_system_fallback_fonts(ctx: &egui::Context) {
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .push(key.to_owned());
-            added_any = true;
+            fallback_syms.push(key.to_owned());
         }
     }
 
-    if added_any {
-        ctx.set_fonts(fonts);
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+        fonts.font_data.insert(
+            "consola".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "consola".to_owned());
     }
+
+    for (fam_name, primary) in [
+        ("medium", "pjs_medium"),
+        ("semibold", "pjs_semibold"),
+        ("bold", "pjs_bold"),
+    ] {
+        let mut chain = vec![primary.to_owned(), "pjs_regular".to_owned()];
+        chain.extend(fallback_syms.iter().cloned());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(fam_name.into()), chain);
+    }
+
+    ctx.set_fonts(fonts);
 }
 
 pub fn preset_label(p: ThemePreset) -> &'static str {
     match p {
-        ThemePreset::KillaKiwiDark => "Killa Kiwi Dark",
-        ThemePreset::KillaDryLight => "Killa Dry Light",
-        ThemePreset::KillaEnergy => "Killa Energy",
-        ThemePreset::MidnightCyan => "Midnight Cyan",
-        ThemePreset::CyberCrimson => "Cyber Crimson",
-        ThemePreset::NordicFrost => "Nordic Frost",
-        ThemePreset::VaporMint => "Vapor Mint",
+        ThemePreset::KillaKiwiDark => "Killa Charcoal",
+        ThemePreset::KillaDryLight => "Paper Light",
+        ThemePreset::KillaEnergy => "Espresso Amber",
+        ThemePreset::MidnightCyan => "Graphite Slate",
+        ThemePreset::CyberCrimson => "Oxblood Dark",
+        ThemePreset::NordicFrost => "Nordic Slate",
+        ThemePreset::VaporMint => "Pine Sage",
         ThemePreset::Custom => "Custom Theme",
     }
 }
 
 pub fn preset_short_label(p: ThemePreset) -> &'static str {
     match p {
-        ThemePreset::KillaKiwiDark => "Kiwi Dark",
-        ThemePreset::KillaDryLight => "Dry Light",
-        ThemePreset::KillaEnergy => "Energy",
-        ThemePreset::MidnightCyan => "Midnight",
-        ThemePreset::CyberCrimson => "Crimson",
+        ThemePreset::KillaKiwiDark => "Charcoal",
+        ThemePreset::KillaDryLight => "Light",
+        ThemePreset::KillaEnergy => "Espresso",
+        ThemePreset::MidnightCyan => "Graphite",
+        ThemePreset::CyberCrimson => "Oxblood",
         ThemePreset::NordicFrost => "Nordic",
-        ThemePreset::VaporMint => "Vapor Mint",
+        ThemePreset::VaporMint => "Pine",
         ThemePreset::Custom => "Custom",
     }
 }
 
-/// Paint smooth subtle layered ambient glow + restrained edge micro-accents.
+/// Subtle matte surface detail (no neon corner fog or splatter dots).
 pub fn paint_ambient_backdrop(painter: &Painter, rect: Rect, pal: &KillaPalette) {
-    let base_alpha = if pal.is_light { 0.011 } else { 0.016 };
-    let tl_center = Pos2::new(rect.left() + rect.width() * 0.14, rect.top() + rect.height() * 0.14);
-    let br_center = Pos2::new(
-        rect.right() - rect.width() * 0.12,
-        rect.bottom() - rect.height() * 0.12,
+    // Clean, ultra-restrained architectural border line along the top edge only.
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), rect.top() + 1.0),
+            Pos2::new(rect.right(), rect.top() + 1.0),
+        ],
+        Stroke::new(1.0, pal.border),
     );
-    let base_r = rect.width().max(rect.height()) * 0.46;
-
-    // 14 overlapping concentric low-alpha circles create a smooth, band-free radial glow.
-    let steps = 14usize;
-    for i in 0..steps {
-        let t = 1.0 - (i as f32 / steps as f32);
-        let frac = t;
-        painter.circle_filled(
-            tl_center,
-            base_r * frac,
-            pal.accent.gamma_multiply(base_alpha),
-        );
-        painter.circle_filled(
-            br_center,
-            base_r * 0.92 * frac,
-            pal.crimson.gamma_multiply(base_alpha * 0.85),
-        );
-    }
-
-    // Very restrained fine micro-dots near the outer margins only.
-    let mut s = 777u32.wrapping_add(0x9E37_79B9);
-    let mut next_f = || -> f32 {
-        s = s.wrapping_mul(1664525).wrapping_add(1013904223);
-        (s >> 8) as f32 / ((1u32 << 24) as f32)
-    };
-    let dot_col = pal.crimson.gamma_multiply(if pal.is_light { 0.14 } else { 0.22 });
-    for _ in 0..10 {
-        let x = if next_f() < 0.5 {
-            rect.left() + 18.0 + next_f() * rect.width() * 0.16
-        } else {
-            rect.right() - 18.0 - next_f() * rect.width() * 0.16
-        };
-        let y = rect.top() + 50.0 + next_f() * (rect.height() - 100.0).max(20.0);
-        let r = 1.0 + next_f() * 2.2;
-        painter.circle_filled(Pos2::new(x, y), r, dot_col);
-    }
 }
 
-/// Draw the clean modern KILLA brand mark with kiwi slice & bolt vector emblems.
+/// Draw the clean crafted KILLA brand wordmark (real Plus Jakarta Sans Bold, zero blur glow).
 pub fn draw_killa_logo(ui: &mut egui::Ui, pal: &KillaPalette, preset: ThemePreset, compact: bool) {
     let size = if compact {
-        Vec2::new(150.0, 34.0)
+        Vec2::new(140.0, 30.0)
     } else {
-        Vec2::new(280.0, 68.0)
+        Vec2::new(240.0, 56.0)
     };
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
 
-    let title_sz = if compact { 20.0 } else { 40.0 };
-    let center = rect.center() - Vec2::new(0.0, if compact { 5.0 } else { 10.0 });
-    p.text(
-        center + Vec2::new(0.0, if compact { 1.0 } else { 2.0 }),
-        Align2::CENTER_CENTER,
-        "KILLA",
-        FontId::proportional(title_sz),
-        pal.crimson.gamma_multiply(0.32),
-    );
+    let title_sz = if compact { 18.0 } else { 34.0 };
+    let center = rect.center() - Vec2::new(0.0, if compact { 4.0 } else { 9.0 });
     p.text(
         center,
         Align2::CENTER_CENTER,
         "KILLA",
-        FontId::proportional(title_sz),
-        pal.crimson,
+        font_bold(title_sz),
+        pal.text,
     );
 
-    let sub_y = rect.center().y + if compact { 11.0 } else { 19.0 };
+    let sub_y = rect.center().y + if compact { 10.0 } else { 17.0 };
     let (badge_txt, sub_txt) = match preset {
-        ThemePreset::KillaEnergy => ("ENERGY", "120HZ"),
-        ThemePreset::MidnightCyan => ("MIDNIGHT", "CYAN"),
-        ThemePreset::CyberCrimson => ("CYBER", "CRIMSON"),
-        ThemePreset::NordicFrost => ("NORDIC", "FROST"),
-        ThemePreset::VaporMint => ("VAPOR", "MINT"),
-        ThemePreset::Custom => ("CUSTOM", "STUDIO"),
+        ThemePreset::KillaEnergy => ("ESPRESSO", "KIWI"),
+        ThemePreset::MidnightCyan => ("GRAPHITE", "KIWI"),
+        ThemePreset::CyberCrimson => ("OXBLOOD", "KIWI"),
+        ThemePreset::NordicFrost => ("NORDIC", "KIWI"),
+        ThemePreset::VaporMint => ("PINE", "KIWI"),
+        ThemePreset::Custom => ("CUSTOM", "KIWI"),
         ThemePreset::KillaDryLight | ThemePreset::KillaKiwiDark => ("DRY", "KIWI"),
     };
-    let badge_font = FontId::proportional(if compact { 8.5 } else { 10.5 });
-    let sub_font = FontId::proportional(if compact { 10.5 } else { 13.0 });
-    let badge_w = ((badge_txt.len() as f32) * if compact { 6.2 } else { 7.6 }
-        + if compact { 12.0 } else { 18.0 })
-    .max(if compact { 36.0 } else { 48.0 });
-    let badge_h = if compact { 13.0 } else { 18.0 };
-    let sub_est_w = (sub_txt.len() as f32) * if compact { 6.8 } else { 8.4 };
-    let gap = if compact { 5.0 } else { 8.0 };
+    let badge_font = font_semibold(if compact { 8.5 } else { 10.0 });
+    let sub_font = font_semibold(if compact { 10.0 } else { 12.0 });
+    let badge_w = ((badge_txt.len() as f32) * if compact { 6.2 } else { 7.4 }
+        + if compact { 12.0 } else { 16.0 })
+    .max(if compact { 34.0 } else { 44.0 });
+    let badge_h = if compact { 13.0 } else { 17.0 };
+    let sub_est_w = (sub_txt.len() as f32) * if compact { 6.6 } else { 8.0 };
+    let gap = if compact { 5.0 } else { 7.0 };
     let total_w = badge_w + gap + sub_est_w;
     let start_x = rect.center().x - total_w * 0.5;
     let badge_rect = Rect::from_center_size(
         Pos2::new(start_x + badge_w * 0.5, sub_y),
         Vec2::new(badge_w, badge_h),
     );
-    p.rect_filled(badge_rect, CornerRadius::same(255), pal.crimson);
+    p.rect_filled(badge_rect, CornerRadius::same(4), pal.crimson);
     p.text(
         badge_rect.center(),
         Align2::CENTER_CENTER,
@@ -638,15 +628,9 @@ pub fn draw_killa_logo(ui: &mut egui::Ui, pal: &KillaPalette, preset: ThemePrese
     if !compact {
         draw_kiwi_emblem(
             p,
-            Pos2::new(rect.left() + 26.0, rect.center().y - 2.0),
-            16.5,
+            Pos2::new(rect.left() + 24.0, rect.center().y - 1.0),
+            13.5,
             pal.accent,
-        );
-        draw_bolt_emblem(
-            p,
-            Pos2::new(rect.right() - 26.0, rect.center().y - 2.0),
-            14.5,
-            pal.crimson,
         );
     }
 }
@@ -1220,10 +1204,10 @@ pub fn draw_avatar_styled(
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     egui::Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(fg).size(10.0).strong());
+            ui.label(egui::RichText::new(text).font(font_semibold(10.0)).color(fg));
         });
 }
 
@@ -1237,10 +1221,10 @@ pub fn pill_badge_bordered(
     egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(255))
-        .inner_margin(Margin::symmetric(8, 3))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).color(fg).size(10.0).strong());
+            ui.label(egui::RichText::new(text).font(font_semibold(10.0)).color(fg));
         });
 }
 
@@ -1321,7 +1305,7 @@ pub fn toggle_row(
     changed
 }
 
-/// Modern elevated card section container with title header and optional subtitle.
+/// Clean elevated card section container with neutral typography hierarchy (no neon headers).
 pub fn section_card(
     ui: &mut egui::Ui,
     title: &str,
@@ -1330,9 +1314,9 @@ pub fn section_card(
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
     egui::Frame::new()
-        .fill(pal.card)
+        .fill(pal.panel)
         .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(pal.corner_radius.clamp(6, 18)))
+        .corner_radius(CornerRadius::same(pal.corner_radius.clamp(6, 14)))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1340,9 +1324,8 @@ pub fn section_card(
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.label(
                     egui::RichText::new(title)
-                        .size(11.0)
-                        .strong()
-                        .color(pal.accent),
+                        .font(font_semibold(12.5))
+                        .color(pal.text),
                 );
                 if let Some(sub) = subtitle {
                     ui.add(
@@ -1350,56 +1333,56 @@ pub fn section_card(
                             .wrap(),
                     );
                 }
-                ui.add_space(2.0);
-                // Give recessed inputs & slider tracks clean contrast against the card surface.
+                ui.add_space(3.0);
                 ui.scope(|ui| {
                     let vis = ui.visuals_mut();
                     vis.widgets.inactive.bg_fill = pal.bg;
                     vis.widgets.inactive.weak_bg_fill = pal.bg;
                     vis.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border_strong);
                     vis.widgets.hovered.bg_fill = pal.card_hover;
-                    vis.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+                    vis.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.border_strong);
                     add_contents(ui);
                 });
             });
         });
 }
 
-/// Outer rounded container frame for segmented pill tabs / switches.
+/// Outer rounded container frame for segmented tabs / controls.
 pub fn segmented_pill_frame(pal: &KillaPalette) -> egui::Frame {
     egui::Frame::new()
-        .fill(pal.bg)
+        .fill(pal.rail)
         .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(3))
 }
 
-/// Crisp button styled to live inside a `segmented_pill_frame`.
+/// Refined neutral segmented tab button (Linear / macOS style — no neon highlight slabs).
 pub fn segmented_button(
     ui: &mut egui::Ui,
     label: &str,
     selected: bool,
     pal: &KillaPalette,
 ) -> egui::Response {
-    let fg = if selected {
-        if pal.is_light {
-            Color32::WHITE
-        } else {
-            pal.bg
-        }
-    } else {
-        pal.text_dim
-    };
+    let fg = if selected { pal.text } else { pal.text_dim };
     let fill = if selected {
-        pal.accent
+        pal.card_hover
     } else {
         Color32::TRANSPARENT
     };
-    let btn = egui::Button::new(egui::RichText::new(label).size(11.5).strong().color(fg))
-        .fill(fill)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(7))
-        .min_size(Vec2::new(0.0, 24.0));
+    let stroke = if selected {
+        Stroke::new(1.0, pal.border_strong)
+    } else {
+        Stroke::NONE
+    };
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .font(if selected { font_semibold(11.5) } else { FontId::proportional(11.5) })
+            .color(fg),
+    )
+    .fill(fill)
+    .stroke(stroke)
+    .corner_radius(CornerRadius::same(6))
+    .min_size(Vec2::new(0.0, 24.0));
     ui.add(btn)
 }
 
@@ -1796,30 +1779,27 @@ pub fn draw_quota_bar(
             1.0,
             if pct >= 85.0 { pal.crimson } else { pal.border },
         ))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("VPS QUOTA")
-                        .size(9.5)
-                        .strong()
+                    egui::RichText::new("Server Usage")
+                        .font(font_semibold(10.5))
                         .color(pal.text_dim),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(
                         egui::RichText::new(format!("{pct:.2}%"))
-                            .monospace()
-                            .size(9.5)
-                            .strong()
-                            .color(bar_col),
+                            .font(font_medium(10.5))
+                            .color(if pct >= 60.0 { bar_col } else { pal.text }),
                     );
                 });
             });
             ui.add_space(4.0);
             let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(255), pal.bg);
             let mut fill = rect;
@@ -1829,31 +1809,29 @@ pub fn draw_quota_bar(
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "{} / {:.0} GB · {month_lbl}",
+                    "{} of {:.0} GB ({month_lbl})",
                     format_quota_bytes(used),
                     quota_gb
                 ))
-                .monospace()
-                .size(9.5)
+                .size(10.0)
                 .color(pal.text_dim),
             );
             if stats.ram_total_bytes > 0 {
-                ui.add_space(3.0);
+                ui.add_space(2.0);
                 let ram_pct = (stats.ram_used_bytes as f64 / stats.ram_total_bytes as f64) * 100.0;
                 let cpu_col = if stats.cpu_usage_pct >= 85.0 || ram_pct >= 85.0 {
                     pal.crimson
                 } else if stats.cpu_usage_pct >= 65.0 || ram_pct >= 68.0 {
                     pal.warn
                 } else {
-                    pal.accent
+                    pal.text_dim
                 };
                 ui.label(
                     egui::RichText::new(format!(
-                        "CPU {:.0}% · RAM {:.0}% · ↑{}k",
+                        "CPU {:.0}%  ·  RAM {:.0}%  ·  Up {} kbps",
                         stats.cpu_usage_pct, ram_pct, stats.net_tx_kbps
                     ))
-                    .monospace()
-                    .size(9.5)
+                    .size(10.0)
                     .color(cpu_col),
                 );
             }
