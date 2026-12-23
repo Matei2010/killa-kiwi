@@ -809,29 +809,42 @@ impl MediaBridge {
                     tx_cap_frames += 1;
                     let want_key = force_key.swap(false, Ordering::Relaxed);
 
-                    // Throttled local self-preview (~15fps) so the streamer always sees their own live image!
-                    if last_preview.elapsed() >= Duration::from_millis(66) {
+                    // Crisp local self-preview (~30fps) at native resolution (capped at 1080p for 4K monitors)
+                    // so the streamer sees a sharp live preview without extra CPU downscaling overhead.
+                    if last_preview.elapsed() >= Duration::from_millis(33) {
                         last_preview = Instant::now();
                         preview_seq += 1;
-                        let pw = 424usize;
-                        let ph = 240usize;
-                        let thumb = killa_media::killa_raw::scale_rgba(
-                            &frame.rgba,
-                            frame.width as usize,
-                            frame.height as usize,
-                            pw,
-                            ph,
-                        );
-                        let cur_backend = stats_arc.read().active_backend.clone();
-                        let cur_fps = stats_arc.read().sent_fps;
-                        let cur_kbps = stats_arc.read().sent_kbps;
+                        let (pw, ph, preview_rgba) = if frame.width <= 1920 && frame.height <= 1080
+                        {
+                            (frame.width, frame.height, frame.rgba.clone())
+                        } else {
+                            let scale = (1920.0 / frame.width as f32)
+                                .min(1080.0 / frame.height as f32);
+                            let nw = ((frame.width as f32 * scale).round() as usize).max(2) & !1;
+                            let nh = ((frame.height as f32 * scale).round() as usize).max(2) & !1;
+                            (
+                                nw as u32,
+                                nh as u32,
+                                killa_media::killa_raw::scale_rgba(
+                                    &frame.rgba,
+                                    frame.width as usize,
+                                    frame.height as usize,
+                                    nw,
+                                    nh,
+                                ),
+                            )
+                        };
+                        let (cur_backend, cur_fps, cur_kbps) = {
+                            let s = stats_arc.read();
+                            (s.active_backend.clone(), s.sent_fps, s.sent_kbps)
+                        };
                         preview_frames_arc.write().insert(
                             my_id,
                             LatestVideoFrame {
                                 seq: preview_seq,
-                                rgba: Arc::new(thumb),
-                                width: pw as u32,
-                                height: ph as u32,
+                                rgba: Arc::new(preview_rgba),
+                                width: pw,
+                                height: ph,
                                 backend_name: cur_backend,
                                 fps: cur_fps,
                                 kbps: cur_kbps,

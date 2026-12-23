@@ -331,11 +331,14 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 Color32::WHITE,
                             );
 
-                            // Top-right: live FPS / bitrate / codec telemetry chip
+                            // Top-right: live resolution / FPS / bitrate telemetry chip
                             let stats_txt = if let Some(latest) =
                                 app.media.latest_frames.read().get(&uid)
                             {
-                                format!("{:.0} FPS · {} kbps", latest.fps, latest.kbps)
+                                format!(
+                                    "{}×{} · {:.0} FPS · {} kbps",
+                                    latest.width, latest.height, latest.fps, latest.kbps
+                                )
                             } else if let Some(sc) = st_cfg {
                                 format!("{}p{} · {}", sc.height, sc.fps, sc.codec.short_name())
                             } else {
