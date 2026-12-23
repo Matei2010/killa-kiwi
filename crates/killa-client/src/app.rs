@@ -67,6 +67,36 @@ impl SavedServer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropTarget {
+    MyAvatar,
+    ActiveServerIcon,
+    HostServerDraft,
+}
+
+impl CropTarget {
+    pub fn is_server_icon(self) -> bool {
+        !matches!(self, Self::MyAvatar)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::MyAvatar => "Crop Profile Picture",
+            Self::ActiveServerIcon => "Crop Server Picture",
+            Self::HostServerDraft => "Crop New Server Picture",
+        }
+    }
+}
+
+pub struct ImageCropState {
+    pub target: CropTarget,
+    pub image: image::DynamicImage,
+    pub preview_tex: Option<TextureHandle>,
+    pub zoom: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServerModalTab {
     #[default]
@@ -213,6 +243,7 @@ pub struct KillaApp {
     pub host_server_port_draft: String,
     pub host_server_public_host_draft: String,
     pub host_server_icon_draft: Option<String>,
+    pub crop_modal: Option<ImageCropState>,
 
     // Identity & E2EE
     pub identity_keys: IdentityKeyPair,
@@ -503,6 +534,7 @@ impl KillaApp {
             host_server_port_draft: "7778".into(),
             host_server_public_host_draft: "127.0.0.1".into(),
             host_server_icon_draft: None,
+            crop_modal: None,
             identity_keys: IdentityKeyPair::generate(),
             room_cipher: None,
             e2ee_enabled: true,
@@ -592,6 +624,41 @@ impl KillaApp {
                 Some("settings") => AppTab::Settings,
                 Some("profile") => {
                     app.settings_tab = SettingsTab::SecurityAndTheme;
+                    AppTab::Settings
+                }
+                Some("crop") => {
+                    app.settings_tab = SettingsTab::SecurityAndTheme;
+                    // Build a vibrant synthetic 640×400 sample image to visually inspect the interactive Crop & Zoom modal!
+                    let mut buf = image::RgbImage::new(640, 400);
+                    for (x, y, px) in buf.enumerate_pixels_mut() {
+                        let fx = x as f32 / 640.0;
+                        let fy = y as f32 / 400.0;
+                        let dx = (x as f32 - 320.0) / 140.0;
+                        let dy = (y as f32 - 200.0) / 140.0;
+                        let r_dist = dx.hypot(dy);
+                        if r_dist < 0.85 {
+                            let ring = (1.0 - r_dist).clamp(0.0, 1.0);
+                            *px = image::Rgb([
+                                (80.0 + ring * 110.0) as u8,
+                                (175.0 + ring * 70.0) as u8,
+                                (20.0 + ring * 60.0) as u8,
+                            ]);
+                        } else {
+                            *px = image::Rgb([
+                                (24.0 + fx * 190.0) as u8,
+                                (28.0 + (1.0 - fy) * 90.0) as u8,
+                                (54.0 + fy * 165.0) as u8,
+                            ]);
+                        }
+                    }
+                    app.crop_modal = Some(ImageCropState {
+                        target: CropTarget::MyAvatar,
+                        image: image::DynamicImage::ImageRgb8(buf),
+                        preview_tex: None,
+                        zoom: 1.45,
+                        offset_x: 24.0,
+                        offset_y: -12.0,
+                    });
                     AppTab::Settings
                 }
                 _ => AppTab::Stage,
@@ -901,22 +968,68 @@ impl KillaApp {
         self.save_prefs();
     }
 
+    pub fn open_crop_modal_from_path(&mut self, target: CropTarget, path: &std::path::Path) {
+        match image::open(path) {
+            Ok(img) => {
+                // Keep reasonable max dimension for smooth real-time preview while preserving crisp crop quality.
+                let capped = if img.width() > 1400 || img.height() > 1400 {
+                    img.resize(1400, 1400, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                };
+                self.crop_modal = Some(ImageCropState {
+                    target,
+                    image: capped,
+                    preview_tex: None,
+                    zoom: 1.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                });
+            }
+            Err(e) => {
+                self.push_toast(format!("Could not open image: {e}"));
+            }
+        }
+    }
+
+    pub fn apply_cropped_image(&mut self, target: CropTarget, b64: String) {
+        match target {
+            CropTarget::MyAvatar => {
+                self.my_avatar_b64 = Some(b64);
+                self.push_profile_update(true);
+                self.push_toast("Profile picture cropped & updated!");
+            }
+            CropTarget::ActiveServerIcon => {
+                self.server_icon_b64 = Some(b64.clone());
+                if let Some(srv) = self
+                    .saved_servers
+                    .iter_mut()
+                    .find(|s| s.id == self.active_server_id)
+                {
+                    srv.icon_b64 = Some(b64.clone());
+                }
+                if let Some(net) = &self.net {
+                    net.send_ctrl(ClientMsg::UpdateServerIcon {
+                        icon_b64: Some(b64),
+                    });
+                }
+                self.save_prefs();
+                self.push_toast("Server profile picture cropped & updated!");
+            }
+            CropTarget::HostServerDraft => {
+                self.host_server_icon_draft = Some(b64);
+                self.push_toast("New server picture cropped & ready!");
+            }
+        }
+    }
+
     pub fn pick_and_upload_my_avatar(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Choose Your Profile Picture")
             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
             .pick_file()
         {
-            match crate::theme::encode_image_file_to_avatar_b64(&path) {
-                Ok(b64) => {
-                    self.my_avatar_b64 = Some(b64);
-                    self.push_profile_update(true);
-                    self.push_toast("Profile picture updated!");
-                }
-                Err(e) => {
-                    self.push_toast(format!("Could not load image: {e}"));
-                }
-            }
+            self.open_crop_modal_from_path(CropTarget::MyAvatar, &path);
         }
     }
 
@@ -937,28 +1050,7 @@ impl KillaApp {
             .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
             .pick_file()
         {
-            match crate::theme::encode_image_file_to_avatar_b64(&path) {
-                Ok(b64) => {
-                    self.server_icon_b64 = Some(b64.clone());
-                    if let Some(srv) = self
-                        .saved_servers
-                        .iter_mut()
-                        .find(|s| s.id == self.active_server_id)
-                    {
-                        srv.icon_b64 = Some(b64.clone());
-                    }
-                    if let Some(net) = &self.net {
-                        net.send_ctrl(ClientMsg::UpdateServerIcon {
-                            icon_b64: Some(b64),
-                        });
-                    }
-                    self.save_prefs();
-                    self.push_toast("Server profile picture updated!");
-                }
-                Err(e) => {
-                    self.push_toast(format!("Could not load server picture: {e}"));
-                }
-            }
+            self.open_crop_modal_from_path(CropTarget::ActiveServerIcon, &path);
         }
     }
 
@@ -2171,6 +2263,234 @@ impl eframe::App for KillaApp {
             crate::ui::stage::render_pip_viewports(self, &ctx);
         }
 
+        // Interactive Crop & Zoom modal for Profile Pictures & Server Icons!
+        if self.crop_modal.is_some() {
+            let pal = self.palette();
+            let mut action_apply = false;
+            let mut action_cancel = false;
+            let title = self
+                .crop_modal
+                .as_ref()
+                .map(|c| c.target.title())
+                .unwrap_or("Crop Picture");
+
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .fade_in(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .default_width(370.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.panel)
+                        .stroke(Stroke::new(1.2, pal.border_strong))
+                        .corner_radius(CornerRadius::same(16))
+                        .shadow(card_shadow(&pal))
+                        .inner_margin(egui::Margin::same(18)),
+                )
+                .show(&ctx, |ui| {
+                    if let Some(crop) = self.crop_modal.as_mut() {
+                        let is_sq = crop.target.is_server_icon();
+                        let src_w = crop.image.width().max(1);
+                        let src_h = crop.image.height().max(1);
+
+                        // Lazily upload preview texture to GPU once.
+                        if crop.preview_tex.is_none() {
+                            let rgba = crop.image.to_rgba8();
+                            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                [src_w as usize, src_h as usize],
+                                rgba.as_raw(),
+                            );
+                            crop.preview_tex = Some(ctx.load_texture(
+                                "killa_crop_preview_src",
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            ));
+                        }
+
+                        ui.label(
+                            RichText::new("Drag to reposition · Scroll wheel or slider to zoom")
+                                .size(11.5)
+                                .color(pal.text_dim),
+                        );
+                        ui.add_space(10.0);
+
+                        // Interactive 296×296 crop canvas
+                        let canvas_side = 296.0f32;
+                        ui.vertical_centered(|ui| {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::Vec2::splat(canvas_side),
+                                egui::Sense::click_and_drag(),
+                            );
+
+                            // Scroll wheel zoom when pointer hovers canvas
+                            if resp.hovered() {
+                                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                                if scroll_y.abs() > 0.1 {
+                                    crop.zoom = (crop.zoom + scroll_y * 0.004).clamp(1.0, 4.0);
+                                }
+                            }
+
+                            let (_, _, cur_crop_side, _, _) = crate::theme::compute_crop_square(
+                                src_w,
+                                src_h,
+                                crop.zoom,
+                                crop.offset_x,
+                                crop.offset_y,
+                            );
+
+                            // Dragging moves image directly in exact source-pixel ratio
+                            if resp.dragged() {
+                                let delta = resp.drag_delta();
+                                let px_per_pt = cur_crop_side / canvas_side;
+                                crop.offset_x += delta.x * px_per_pt;
+                                crop.offset_y += delta.y * px_per_pt;
+                            }
+
+                            let (x0, y0, crop_side, clamped_ox, clamped_oy) =
+                                crate::theme::compute_crop_square(
+                                    src_w,
+                                    src_h,
+                                    crop.zoom,
+                                    crop.offset_x,
+                                    crop.offset_y,
+                                );
+                            crop.offset_x = clamped_ox;
+                            crop.offset_y = clamped_oy;
+
+                            let uv = egui::Rect::from_min_max(
+                                egui::Pos2::new(x0 / src_w as f32, y0 / src_h as f32),
+                                egui::Pos2::new(
+                                    (x0 + crop_side) / src_w as f32,
+                                    (y0 + crop_side) / src_h as f32,
+                                ),
+                            );
+
+                            let p = ui.painter();
+                            p.rect_filled(rect, CornerRadius::same(12), pal.bg);
+                            if let Some(tex) = &crop.preview_tex {
+                                p.image(tex.id(), rect, uv, egui::Color32::WHITE);
+                            }
+
+                            // Smooth anti-aliased dark vignette outside the circle or squircle
+                            let mask_id = crate::theme::resolve_crop_vignette_mask(&ctx, is_sq);
+                            p.image(
+                                mask_id,
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::Pos2::ZERO,
+                                    egui::Pos2::new(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+
+                            // Subtle rule-of-thirds guides while dragging
+                            if resp.dragged() {
+                                let guide_col = egui::Color32::from_white_alpha(75);
+                                for frac in [1.0 / 3.0, 2.0 / 3.0] {
+                                    let gx = rect.left() + rect.width() * frac;
+                                    let gy = rect.top() + rect.height() * frac;
+                                    p.line_segment(
+                                        [
+                                            egui::Pos2::new(gx, rect.top() + 8.0),
+                                            egui::Pos2::new(gx, rect.bottom() - 8.0),
+                                        ],
+                                        Stroke::new(1.0, guide_col),
+                                    );
+                                    p.line_segment(
+                                        [
+                                            egui::Pos2::new(rect.left() + 8.0, gy),
+                                            egui::Pos2::new(rect.right() - 8.0, gy),
+                                        ],
+                                        Stroke::new(1.0, guide_col),
+                                    );
+                                }
+                            }
+
+                            // Crisp accent guide outline matching exact final cutout
+                            let inset_rect = rect.shrink(6.0);
+                            if is_sq {
+                                p.rect_stroke(
+                                    inset_rect,
+                                    CornerRadius::same(58),
+                                    Stroke::new(2.0, pal.accent),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else {
+                                p.circle_stroke(
+                                    rect.center(),
+                                    canvas_side * 0.5 - 6.0,
+                                    Stroke::new(2.0, pal.accent),
+                                );
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Zoom").size(12.0).color(pal.text_dim));
+                            ui.add(
+                                egui::Slider::new(&mut crop.zoom, 1.0..=4.0)
+                                    .suffix("x")
+                                    .fixed_decimals(2),
+                            );
+                            if ui.small_button("Reset").clicked() {
+                                crop.zoom = 1.0;
+                                crop.offset_x = 0.0;
+                                crop.offset_y = 0.0;
+                            }
+                        });
+
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let apply_btn = egui::Button::new(
+                                RichText::new("✓ Apply & Save")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(if pal.is_light {
+                                        egui::Color32::WHITE
+                                    } else {
+                                        pal.bg
+                                    }),
+                            )
+                            .fill(pal.accent)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(egui::Vec2::new(150.0, 34.0));
+                            if ui.add(apply_btn).clicked() {
+                                action_apply = true;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new("Cancel").size(12.0))
+                                        .fill(pal.card)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(egui::Vec2::new(90.0, 34.0)),
+                                )
+                                .clicked()
+                            {
+                                action_cancel = true;
+                            }
+                        });
+                    }
+                });
+
+            if action_cancel {
+                self.crop_modal = None;
+            } else if action_apply {
+                if let Some(crop) = self.crop_modal.take() {
+                    match crate::theme::encode_cropped_image_to_avatar_b64(
+                        &crop.image,
+                        crop.zoom,
+                        crop.offset_x,
+                        crop.offset_y,
+                    ) {
+                        Ok(b64) => self.apply_cropped_image(crop.target, b64),
+                        Err(e) => self.push_toast(format!("Crop failed: {e}")),
+                    }
+                }
+            }
+        }
+
         // Add / Host Server modal (multi-server switching while logged in!)
         if self.show_server_modal {
             let pal = self.palette();
@@ -2321,10 +2641,7 @@ impl eframe::App for KillaApp {
                                         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
                                         .pick_file()
                                     {
-                                        match crate::theme::encode_image_file_to_avatar_b64(&path) {
-                                            Ok(b64) => self.host_server_icon_draft = Some(b64),
-                                            Err(e) => self.push_toast(format!("Image error: {e}")),
-                                        }
+                                        self.open_crop_modal_from_path(CropTarget::HostServerDraft, &path);
                                     }
                                 }
                                 if self.host_server_icon_draft.is_some() && ui.small_button("✕").clicked() {

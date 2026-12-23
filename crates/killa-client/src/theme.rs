@@ -674,14 +674,45 @@ pub fn draw_bolt_emblem(p: &Painter, center: Pos2, r: f32, color: Color32) {
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-/// Resize, center-crop to 128×128, and JPEG-encode an image file into base64 suitable for avatars / server icons.
-pub fn encode_image_file_to_avatar_b64(path: &std::path::Path) -> anyhow::Result<String> {
-    let img = image::open(path)?;
-    let (w, h) = (img.width(), img.height());
-    let side = w.min(h).max(1);
-    let x = (w - side) / 2;
-    let y = (h - side) / 2;
-    let cropped = img.crop_imm(x, y, side, side);
+/// Compute exact pixel crop square `(x0, y0, crop_side)` inside a source image of size `(src_w, src_h)`
+/// for a given `zoom` (`1.0..=4.0`) and source-pixel pan offset `(offset_x, offset_y)`.
+/// Dragging the image right/down increases `offset_x`/`offset_y`, shifting the crop window left/up.
+pub fn compute_crop_square(
+    src_w: u32,
+    src_h: u32,
+    zoom: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (f32, f32, f32, f32, f32) {
+    let sw = (src_w.max(1)) as f32;
+    let sh = (src_h.max(1)) as f32;
+    let base_side = sw.min(sh);
+    let z = zoom.clamp(1.0, 4.0);
+    let crop_side = (base_side / z).clamp(16.0_f32.min(base_side), base_side);
+    let max_dx = ((sw - crop_side) * 0.5).max(0.0);
+    let max_dy = ((sh - crop_side) * 0.5).max(0.0);
+    let clamped_ox = offset_x.clamp(-max_dx, max_dx);
+    let clamped_oy = offset_y.clamp(-max_dy, max_dy);
+    let cx = sw * 0.5 - clamped_ox;
+    let cy = sh * 0.5 - clamped_oy;
+    let x0 = (cx - crop_side * 0.5).clamp(0.0, (sw - crop_side).max(0.0));
+    let y0 = (cy - crop_side * 0.5).clamp(0.0, (sh - crop_side).max(0.0));
+    (x0, y0, crop_side, clamped_ox, clamped_oy)
+}
+
+/// Crop `img` using exact `(zoom, offset_x, offset_y)`, Lanczos3-resize to 128×128, and JPEG-encode to base64.
+pub fn encode_cropped_image_to_avatar_b64(
+    img: &image::DynamicImage,
+    zoom: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> anyhow::Result<String> {
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let (x0, y0, crop_side, _, _) = compute_crop_square(w, h, zoom, offset_x, offset_y);
+    let side = (crop_side.round() as u32).clamp(1, w.min(h));
+    let xi = (x0.round() as u32).min(w.saturating_sub(side));
+    let yi = (y0.round() as u32).min(h.saturating_sub(side));
+    let cropped = img.crop_imm(xi, yi, side, side);
     let resized = cropped.resize_exact(128, 128, image::imageops::FilterType::Lanczos3);
     let rgb = resized.to_rgb8();
 
@@ -695,6 +726,65 @@ pub fn encode_image_file_to_avatar_b64(path: &std::path::Path) -> anyhow::Result
         }
     }
     anyhow::bail!("Image too large even after compression")
+}
+
+/// Resize, center-crop to 128×128, and JPEG-encode an image file into base64 suitable for avatars / server icons.
+#[allow(dead_code)]
+pub fn encode_image_file_to_avatar_b64(path: &std::path::Path) -> anyhow::Result<String> {
+    let img = image::open(path)?;
+    encode_cropped_image_to_avatar_b64(&img, 1.0, 0.0, 0.0)
+}
+
+/// Return a cached 256×256 translucent dark vignette texture with an anti-aliased transparent cutout
+/// (circle for user avatars, rounded-square for server icons) for WYSIWYG crop framing.
+pub fn resolve_crop_vignette_mask(ctx: &egui::Context, rounded_square: bool) -> TextureId {
+    let id = egui::Id::unique(if rounded_square {
+        "killa_crop_mask_squircle"
+    } else {
+        "killa_crop_mask_circle"
+    });
+    if let Some(existing) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return existing.id();
+    }
+
+    let sz = 256usize;
+    let half = sz as f32 * 0.5;
+    let mut rgba = vec![0u8; sz * sz * 4];
+    for py in 0..sz {
+        for px in 0..sz {
+            let dx = (px as f32 + 0.5) - half;
+            let dy = (py as f32 + 0.5) - half;
+            let dist = if rounded_square {
+                let r = 52.0f32;
+                let inset = half - 6.0 - r;
+                let qx = dx.abs() - inset;
+                let qy = dy.abs() - inset;
+                (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - r
+            } else {
+                dx.hypot(dy) - (half - 6.0)
+            };
+            // Outside the shape => dark vignette (alpha ~172), inside => fully transparent (0).
+            let outside = (dist * 0.7 + 0.5).clamp(0.0, 1.0);
+            let idx = (py * sz + px) * 4;
+            rgba[idx] = 8;
+            rgba[idx + 1] = 10;
+            rgba[idx + 2] = 14;
+            rgba[idx + 3] = (outside * 172.0).round() as u8;
+        }
+    }
+    let img = ColorImage::from_rgba_unmultiplied([sz, sz], &rgba);
+    let tex = ctx.load_texture(
+        if rounded_square {
+            "killa_crop_vignette_sq"
+        } else {
+            "killa_crop_vignette_ci"
+        },
+        img,
+        TextureOptions::LINEAR,
+    );
+    let tex_id = tex.id();
+    ctx.data_mut(|d| d.insert_temp(id, tex));
+    tex_id
 }
 
 fn hash_avatar_key(b64: &str, rounded_square: bool) -> u64 {

@@ -19,6 +19,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -33,6 +34,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -41,6 +43,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -48,8 +51,11 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -119,19 +125,202 @@ private fun decodeB64Bitmap(b64: String?): ImageBitmap? {
     }
 }
 
-private fun encodeUriToAvatarB64(ctx: Context, uri: Uri): String? {
+private fun decodeBitmapFromUri(ctx: Context, uri: Uri): Bitmap? {
     return try {
         val raw = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) } ?: return null
-        val side = minOf(raw.width, raw.height).coerceAtLeast(1)
-        val x = (raw.width - side) / 2
-        val y = (raw.height - side) / 2
-        val square = Bitmap.createBitmap(raw, x, y, side, side)
+        val maxDim = maxOf(raw.width, raw.height)
+        if (maxDim > 1400) {
+            val scale = 1400f / maxDim.toFloat()
+            Bitmap.createScaledBitmap(raw, (raw.width * scale).toInt().coerceAtLeast(1), (raw.height * scale).toInt().coerceAtLeast(1), true)
+        } else {
+            raw
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+private fun computeAndroidCropRect(
+    srcW: Int,
+    srcH: Int,
+    zoom: Float,
+    offsetX: Float,
+    offsetY: Float,
+): FloatArray {
+    val sw = srcW.coerceAtLeast(1).toFloat()
+    val sh = srcH.coerceAtLeast(1).toFloat()
+    val baseSide = minOf(sw, sh)
+    val z = zoom.coerceIn(1f, 4f)
+    val cropSide = (baseSide / z).coerceIn(minOf(16f, baseSide), baseSide)
+    val maxDx = ((sw - cropSide) * 0.5f).coerceAtLeast(0f)
+    val maxDy = ((sh - cropSide) * 0.5f).coerceAtLeast(0f)
+    val ox = offsetX.coerceIn(-maxDx, maxDx)
+    val oy = offsetY.coerceIn(-maxDy, maxDy)
+    val x0 = (sw * 0.5f - ox - cropSide * 0.5f).coerceIn(0f, (sw - cropSide).coerceAtLeast(0f))
+    val y0 = (sh * 0.5f - oy - cropSide * 0.5f).coerceIn(0f, (sh - cropSide).coerceAtLeast(0f))
+    return floatArrayOf(x0, y0, cropSide, ox, oy)
+}
+
+private fun encodeCroppedBitmapToAvatarB64(
+    raw: Bitmap,
+    zoom: Float,
+    offsetX: Float,
+    offsetY: Float,
+): String? {
+    return try {
+        val c = computeAndroidCropRect(raw.width, raw.height, zoom, offsetX, offsetY)
+        val side = c[2].toInt().coerceIn(1, minOf(raw.width, raw.height))
+        val x0 = c[0].toInt().coerceIn(0, (raw.width - side).coerceAtLeast(0))
+        val y0 = c[1].toInt().coerceIn(0, (raw.height - side).coerceAtLeast(0))
+        val square = Bitmap.createBitmap(raw, x0, y0, side, side)
         val scaled = Bitmap.createScaledBitmap(square, 128, 128, true)
         val baos = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, 84, baos)
         Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
     } catch (_: Throwable) {
         null
+    }
+}
+
+@Composable
+private fun ImageCropDialog(
+    pal: KillaThemeColors,
+    title: String,
+    bitmap: Bitmap,
+    isServerIcon: Boolean,
+    onDismiss: () -> Unit,
+    onApply: (String) -> Unit,
+) {
+    val imgBmp = remember(bitmap) { bitmap.asImageBitmap() }
+    var zoom by remember(bitmap) { mutableFloatStateOf(1f) }
+    var offsetX by remember(bitmap) { mutableFloatStateOf(0f) }
+    var offsetY by remember(bitmap) { mutableFloatStateOf(0f) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(pal.panel)
+                .border(1.dp, pal.border, RoundedCornerShape(16.dp))
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = pal.text)
+            Text(
+                "Drag to move · Pinch or use slider to zoom",
+                fontSize = 11.sp,
+                color = pal.textDim,
+            )
+
+            Box(
+                modifier = Modifier
+                    .size(250.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(pal.bg)
+                    .pointerInput(bitmap) {
+                        detectTransformGestures { _, pan, gestureZoom, _ ->
+                            val nextZoom = (zoom * gestureZoom).coerceIn(1f, 4f)
+                            val curSide = computeAndroidCropRect(bitmap.width, bitmap.height, nextZoom, offsetX, offsetY)[2]
+                            val pxPerPx = curSide / size.width.coerceAtLeast(1).toFloat()
+                            val clamped = computeAndroidCropRect(
+                                bitmap.width,
+                                bitmap.height,
+                                nextZoom,
+                                offsetX + pan.x * pxPerPx,
+                                offsetY + pan.y * pxPerPx,
+                            )
+                            zoom = nextZoom
+                            offsetX = clamped[3]
+                            offsetY = clamped[4]
+                        }
+                    },
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val c = computeAndroidCropRect(bitmap.width, bitmap.height, zoom, offsetX, offsetY)
+                    val side = c[2].toInt().coerceIn(1, minOf(bitmap.width, bitmap.height))
+                    val x0 = c[0].toInt().coerceIn(0, (bitmap.width - side).coerceAtLeast(0))
+                    val y0 = c[1].toInt().coerceIn(0, (bitmap.height - side).coerceAtLeast(0))
+                    drawImage(
+                        image = imgBmp,
+                        srcOffset = IntOffset(x0, y0),
+                        srcSize = IntSize(side, side),
+                        dstOffset = IntOffset.Zero,
+                        dstSize = IntSize(size.width.toInt(), size.height.toInt()),
+                    )
+                    // Translucent border guide showing exact circular or rounded-square cutout
+                    val inset = 8f
+                    if (isServerIcon) {
+                        drawRoundRect(
+                            color = pal.accent,
+                            topLeft = Offset(inset, inset),
+                            size = Size(size.width - inset * 2f, size.height - inset * 2f),
+                            cornerRadius = CornerRadius(42f, 42f),
+                            style = Stroke(width = 4f),
+                        )
+                    } else {
+                        drawCircle(
+                            color = pal.accent,
+                            radius = size.minDimension * 0.5f - inset,
+                            center = Offset(size.width * 0.5f, size.height * 0.5f),
+                            style = Stroke(width = 4f),
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Zoom", fontSize = 11.sp, color = pal.textDim)
+                Slider(
+                    value = zoom,
+                    onValueChange = { z ->
+                        val clamped = computeAndroidCropRect(bitmap.width, bitmap.height, z, offsetX, offsetY)
+                        zoom = z
+                        offsetX = clamped[3]
+                        offsetY = clamped[4]
+                    },
+                    valueRange = 1f..4f,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = {
+                    zoom = 1f
+                    offsetX = 0f
+                    offsetY = 0f
+                }) {
+                    Text("Reset", fontSize = 11.sp, color = pal.accent)
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Cancel")
+                }
+                Button(
+                    onClick = {
+                        val b64 = encodeCroppedBitmapToAvatarB64(bitmap, zoom, offsetX, offsetY)
+                        if (b64 != null) onApply(b64)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = pal.accent,
+                        contentColor = if (pal.isLight) Color.White else pal.bg,
+                    ),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Apply & Save", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
     }
 }
 
@@ -1844,19 +2033,40 @@ private fun SettingsTab(
     onSignOut: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    var pendingCropBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var pendingCropIsServer by remember { mutableStateOf(false) }
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            encodeUriToAvatarB64(ctx, uri)?.let { b64 ->
-                onUpdateMyProfile(b64, true, myCosmetic)
+            decodeBitmapFromUri(ctx, uri)?.let { bmp ->
+                pendingCropIsServer = false
+                pendingCropBitmap = bmp
             }
         }
     }
     val serverIconPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            encodeUriToAvatarB64(ctx, uri)?.let { b64 ->
-                onUpdateServerIcon(b64)
+            decodeBitmapFromUri(ctx, uri)?.let { bmp ->
+                pendingCropIsServer = true
+                pendingCropBitmap = bmp
             }
         }
+    }
+    pendingCropBitmap?.let { bmp ->
+        ImageCropDialog(
+            pal = pal,
+            title = if (pendingCropIsServer) "Crop Server Picture" else "Crop Profile Picture",
+            bitmap = bmp,
+            isServerIcon = pendingCropIsServer,
+            onDismiss = { pendingCropBitmap = null },
+            onApply = { b64 ->
+                if (pendingCropIsServer) {
+                    onUpdateServerIcon(b64)
+                } else {
+                    onUpdateMyProfile(b64, true, myCosmetic)
+                }
+                pendingCropBitmap = null
+            },
+        )
     }
     val usedGb = snapshot.monthEgressBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
     val quotaGb = (snapshot.monthQuotaBytes.coerceAtLeast(1L)).toDouble() / (1024.0 * 1024.0 * 1024.0)
