@@ -116,6 +116,8 @@ pub struct ServerState {
     pub update_repo: String,
     /// Require verified email+password accounts instead of guest `Hello`.
     pub require_auth: bool,
+    /// Allow already-logged-in Killa Kiwi users to join via `AuthFederated` with the same identity.
+    pub allow_federated: bool,
     /// Optional Gmail / SMTPS configuration for sending 6-digit verification codes.
     pub smtp: Option<SmtpConfig>,
     pub db: Arc<Database>,
@@ -135,6 +137,7 @@ impl ServerState {
         egress_quota_bytes: u64,
         update_repo: String,
         require_auth: bool,
+        allow_federated: bool,
         smtp: Option<SmtpConfig>,
         db: Arc<Database>,
     ) -> Arc<Self> {
@@ -158,6 +161,7 @@ impl ServerState {
             egress_quota_bytes,
             update_repo,
             require_auth,
+            allow_federated,
             smtp,
             db,
             peers: DashMap::new(),

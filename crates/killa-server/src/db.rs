@@ -854,6 +854,61 @@ impl Database {
         let conn = self.conn.lock();
         let _ = conn.execute("DELETE FROM sessions WHERE account_id = ?1", params![account_id]);
     }
+
+    /// Upsert a verified federated user account (used when an already-logged-in Killa Kiwi user
+    /// switches onto a friend's or self-hosted server with the exact same identity).
+    pub fn upsert_federated_account(
+        &self,
+        email: &str,
+        username: &str,
+        accent: [u8; 3],
+    ) -> std::result::Result<AccountRow, String> {
+        let conn = self.conn.lock();
+        let now = Utc::now().timestamp_millis();
+        if let Ok(existing_id) = conn.query_row(
+            "SELECT id FROM accounts WHERE lower(email) = lower(?1)",
+            params![email],
+            |r| r.get::<_, i64>(0),
+        ) {
+            let _ = conn.execute(
+                "UPDATE accounts SET verified = 1, accent_r = ?1, accent_g = ?2, accent_b = ?3, last_seen_unix_ms = ?4 WHERE id = ?5",
+                params![accent[0] as i64, accent[1] as i64, accent[2] as i64, now, existing_id],
+            );
+            return Self::query_account_by_id_locked(&conn, existing_id)
+                .ok_or_else(|| "Account lookup failed".into());
+        }
+
+        // Avoid username conflict if another email already holds that exact username on this server
+        let mut final_name = username.to_string();
+        let taken: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM accounts WHERE lower(username) = lower(?1)",
+                params![&final_name],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        if taken {
+            final_name = format!("{username}_{}", (now % 1000));
+        }
+
+        conn.execute(
+            "INSERT INTO accounts (email, username, password_hash, verified, accent_r, accent_g, accent_b, created_unix_ms, last_seen_unix_ms)
+             VALUES (?1, ?2, 'federated', 1, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                email,
+                &final_name,
+                accent[0] as i64,
+                accent[1] as i64,
+                accent[2] as i64,
+                now,
+                now
+            ],
+        )
+        .map_err(|e| format!("Failed creating federated member: {e}"))?;
+        let id = conn.last_insert_rowid();
+        Self::query_account_by_id_locked(&conn, id).ok_or_else(|| "Account lookup failed".into())
+    }
 }
 
 #[derive(Debug, Clone)]

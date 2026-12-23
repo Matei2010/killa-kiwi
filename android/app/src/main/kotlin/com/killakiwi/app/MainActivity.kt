@@ -33,12 +33,59 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 private const val DEFAULT_INVITE =
     "killa://92.5.113.142:7777/killa-4a9178d33b96947bf0ce9f0e#0pWglIeiBR2EWvMlWji9BzRFylYrMhLbXiZSbhUSINs"
+
+data class SavedServerEntry(
+    val id: String,
+    val name: String,
+    val inviteUrl: String,
+    val sessionToken: String = "",
+)
+
+private fun loadSavedServers(raw: String?, fallbackToken: String): List<SavedServerEntry> {
+    val list = mutableListOf<SavedServerEntry>()
+    if (!raw.isNullOrBlank()) {
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                list.add(
+                    SavedServerEntry(
+                        id = o.optString("id", "srv-$i"),
+                        name = o.optString("name", "Server"),
+                        inviteUrl = o.optString("inviteUrl", DEFAULT_INVITE),
+                        sessionToken = o.optString("sessionToken", ""),
+                    )
+                )
+            }
+        } catch (_: Throwable) {}
+    }
+    if (list.isEmpty()) {
+        list.add(SavedServerEntry("hq-main", "Killa Kiwi HQ", DEFAULT_INVITE, fallbackToken))
+    }
+    return list
+}
+
+private fun saveSavedServersJson(servers: List<SavedServerEntry>): String {
+    val arr = JSONArray()
+    servers.forEach { s ->
+        arr.put(
+            JSONObject()
+                .put("id", s.id)
+                .put("name", s.name)
+                .put("inviteUrl", s.inviteUrl)
+                .put("sessionToken", s.sessionToken)
+        )
+    }
+    return arr.toString()
+}
 
 data class KillaThemeColors(
     val name: String,
@@ -134,7 +181,40 @@ fun KillaKiwiAndroidApp() {
     var savedEmail by remember { mutableStateOf(prefs.getString("auth_email", "") ?: "") }
     var savedUsername by remember { mutableStateOf(prefs.getString("username", "") ?: "") }
     var savedSessionToken by remember { mutableStateOf(prefs.getString("session_token", "") ?: "") }
-    var inviteLink by remember { mutableStateOf(prefs.getString("invite", DEFAULT_INVITE) ?: DEFAULT_INVITE) }
+    var savedServers by remember {
+        mutableStateOf(loadSavedServers(prefs.getString("saved_servers", null), savedSessionToken))
+    }
+    var activeServerId by remember {
+        mutableStateOf(prefs.getString("active_server_id", "hq-main") ?: "hq-main")
+    }
+    var inviteLink by remember {
+        mutableStateOf(
+            savedServers.find { it.id == activeServerId }?.inviteUrl
+                ?: prefs.getString("invite", DEFAULT_INVITE)
+                ?: DEFAULT_INVITE
+        )
+    }
+
+    fun persistServers(next: List<SavedServerEntry>, activeId: String) {
+        savedServers = next
+        activeServerId = activeId
+        prefs.edit()
+            .putString("saved_servers", saveSavedServersJson(next))
+            .putString("active_server_id", activeId)
+            .apply()
+    }
+
+    fun switchToServer(server: SavedServerEntry) {
+        if (!KillaNative.loaded) return
+        inviteLink = server.inviteUrl
+        persistServers(savedServers, server.id)
+        KillaNative.nativeDisconnect()
+        if (server.sessionToken.isNotBlank()) {
+            KillaNative.nativeAuthResumeSession(server.inviteUrl, server.sessionToken)
+        } else if (savedEmail.isNotBlank() || savedUsername.isNotBlank()) {
+            KillaNative.nativeAuthFederated(server.inviteUrl, savedEmail, savedUsername.ifBlank { "KillaMobile" })
+        }
+    }
 
     var snapshot by remember { mutableStateOf(KillaSnapshot()) }
     var activeChannelId by remember { mutableStateOf<Long?>(null) }
@@ -179,11 +259,24 @@ fun KillaKiwiAndroidApp() {
                     savedSessionToken = parsed.authSessionToken
                     if (parsed.authEmail.isNotBlank()) savedEmail = parsed.authEmail
                     if (parsed.authUsername.isNotBlank()) savedUsername = parsed.authUsername
+                    val updated = savedServers.map { s ->
+                        if (s.id == activeServerId) s.copy(sessionToken = parsed.authSessionToken) else s
+                    }
+                    persistServers(updated, activeServerId)
                     prefs.edit()
                         .putString("session_token", savedSessionToken)
                         .putString("auth_email", savedEmail)
                         .putString("username", savedUsername)
                         .apply()
+                }
+                if (parsed.connected && parsed.serverName.isNotBlank()) {
+                    val cur = savedServers.find { it.id == activeServerId }
+                    if (cur != null && cur.name != parsed.serverName) {
+                        val updated = savedServers.map { s ->
+                            if (s.id == activeServerId) s.copy(name = parsed.serverName) else s
+                        }
+                        persistServers(updated, activeServerId)
+                    }
                 }
                 if (activeChannelId == null) {
                     activeChannelId = parsed.channels.firstOrNull { !it.isVoice }?.id
@@ -262,6 +355,26 @@ fun KillaKiwiAndroidApp() {
                         }
                     },
                     inviteLink = inviteLink,
+                    savedServers = savedServers,
+                    activeServerId = activeServerId,
+                    onSwitchServer = { srv -> switchToServer(srv) },
+                    onAddServer = { label, invUrl ->
+                        val cleanUrl = invUrl.trim()
+                        if (cleanUrl.startsWith("killa://")) {
+                            val existing = savedServers.find { it.inviteUrl == cleanUrl }
+                            if (existing != null) {
+                                switchToServer(existing)
+                            } else {
+                                val newSrv = SavedServerEntry(
+                                    id = "srv-${System.currentTimeMillis()}",
+                                    name = label.trim().ifBlank { "Custom Server" },
+                                    inviteUrl = cleanUrl,
+                                )
+                                persistServers(savedServers + newSrv, newSrv.id)
+                                switchToServer(newSrv)
+                            }
+                        }
+                    },
                     savedEmail = savedEmail,
                     savedUsername = savedUsername,
                     updateState = updateState,
@@ -739,6 +852,10 @@ private fun ConnectedAppScaffold(
     customStatus: String,
     onUpdatePresence: (String, String) -> Unit,
     inviteLink: String,
+    savedServers: List<SavedServerEntry>,
+    activeServerId: String,
+    onSwitchServer: (SavedServerEntry) -> Unit,
+    onAddServer: (String, String) -> Unit,
     savedEmail: String,
     savedUsername: String,
     updateState: AndroidUpdateState,
@@ -839,6 +956,10 @@ private fun ConnectedAppScaffold(
                     channels = snapshot.channels,
                     users = snapshot.users,
                     activeChannelId = activeChannelId,
+                    savedServers = savedServers,
+                    activeServerId = activeServerId,
+                    onSwitchServer = onSwitchServer,
+                    onAddServer = onAddServer,
                     onSelectText = onSelectChannel,
                 )
                 2 -> MembersTab(
@@ -999,8 +1120,17 @@ private fun ChannelsTab(
     channels: List<KillaChannel>,
     users: List<KillaUser>,
     activeChannelId: Long,
+    savedServers: List<SavedServerEntry>,
+    activeServerId: String,
+    onSwitchServer: (SavedServerEntry) -> Unit,
+    onAddServer: (String, String) -> Unit,
     onSelectText: (Long) -> Unit,
 ) {
+    val ctx = LocalContext.current
+    var showAddForm by remember { mutableStateOf(false) }
+    var newSrvName by remember { mutableStateOf("") }
+    var newSrvInvite by remember { mutableStateOf("") }
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -1008,6 +1138,92 @@ private fun ChannelsTab(
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("SERVERS (SAME ACCOUNT)", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+                TextButton(onClick = { showAddForm = !showAddForm }) {
+                    Text(if (showAddForm) "Close" else "+ Add Server", fontSize = 11.sp, color = pal.accent)
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                savedServers.forEach { srv ->
+                    val active = srv.id == activeServerId
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) pal.accent else pal.panel)
+                            .border(1.dp, if (active) pal.accent else pal.border, RoundedCornerShape(10.dp))
+                            .clickable { if (!active) onSwitchServer(srv) }
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            srv.name,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (active) (if (pal.isLight) Color.White else pal.bg) else pal.text,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+            if (showAddForm) {
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(pal.panel)
+                        .border(1.dp, pal.border, RoundedCornerShape(12.dp))
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newSrvName,
+                        onValueChange = { newSrvName = it },
+                        label = { Text("Server Label (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newSrvInvite,
+                            onValueChange = { newSrvInvite = it },
+                            label = { Text("killa:// Invite Link") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedButton(onClick = {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val pasted = cm.primaryClip?.getItemAt(0)?.text?.toString()
+                            if (!pasted.isNullOrBlank()) newSrvInvite = pasted.trim()
+                        }) { Text("Paste") }
+                    }
+                    Button(
+                        onClick = {
+                            if (newSrvInvite.trim().startsWith("killa://")) {
+                                onAddServer(newSrvName, newSrvInvite)
+                                newSrvName = ""
+                                newSrvInvite = ""
+                                showAddForm = false
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = pal.accent,
+                            contentColor = if (pal.isLight) Color.White else pal.bg,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Join & Switch Server", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             Text("TEXT CHANNELS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
         }
         items(channels.filter { !it.isVoice }) { ch ->

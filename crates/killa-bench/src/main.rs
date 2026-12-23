@@ -150,6 +150,7 @@ async fn run_classic_sfu_bench() -> Result<()> {
         egress_quota_gb: 10240,
         update_repo: String::new(),
         require_auth: false,
+        allow_federated: true,
     })
     .await?;
 

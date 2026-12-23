@@ -46,6 +46,10 @@ struct Args {
     /// Allow unauthenticated guest Hello logins (only for local testing; disabled on VPS).
     #[arg(long, default_value_t = false)]
     allow_guest: bool,
+
+    /// Allow already-logged-in Killa Kiwi users to switch onto this server using their existing identity.
+    #[arg(long, default_value_t = false)]
+    allow_federated: bool,
 }
 
 #[tokio::main]
@@ -70,6 +74,7 @@ async fn main() -> Result<()> {
         egress_quota_gb: args.egress_quota_gb,
         update_repo: args.update_repo.clone(),
         require_auth: !args.allow_guest,
+        allow_federated: args.allow_federated,
     })
     .await?;
 

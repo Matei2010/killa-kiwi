@@ -724,6 +724,32 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthConfirmReset
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAuthFederated(
+    mut env: JNIEnv,
+    _class: JClass,
+    invite: JString,
+    email: JString,
+    username: JString,
+) -> jboolean {
+    let inv_s = jstr(&mut env, &invite);
+    let em = jstr(&mut env, &email);
+    let un = jstr(&mut env, &username);
+    let token = InviteLink::parse(inv_s.trim()).map(|i| i.token).unwrap_or_default();
+    let keys = IdentityKeyPair::generate();
+    wrap_auth_call(send_or_start_auth(
+        inv_s,
+        ClientMsg::AuthFederated {
+            invite_token: token,
+            email: em,
+            username: un,
+            accent_color: [163, 230, 0],
+            pubkey: keys.public_bytes(),
+            hw_caps: mobile_hw_caps(),
+        },
+    ))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeSignOut(
     mut env: JNIEnv,
     _class: JClass,

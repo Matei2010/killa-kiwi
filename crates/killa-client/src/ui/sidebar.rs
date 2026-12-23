@@ -56,7 +56,136 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
         ui.add_space(8.0);
         let (div_rect, _) = ui.allocate_exact_size(Vec2::new(28.0, 1.0), Sense::hover());
         ui.painter().rect_filled(div_rect, 0, pal.border);
-        ui.add_space(8.0);
+        ui.add_space(6.0);
+
+        // Multi-server switcher pills (HQ + user-hosted / joined servers) + '+' Add/Host button
+        let servers_snapshot = app.saved_servers.clone();
+        let active_srv_id = app.active_server_id.clone();
+        let mut switch_target: Option<String> = None;
+        let mut remove_target: Option<String> = None;
+        let mut copy_invite_target: Option<String> = None;
+
+        for srv in &servers_snapshot {
+            let is_active = srv.id == active_srv_id;
+            let is_running_local = app.hosted_servers.contains_key(&srv.id);
+            let (srect, sresp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+            let sp = ui.painter();
+            let fill = if is_active {
+                pal.accent
+            } else if sresp.hovered() {
+                pal.card_hover
+            } else {
+                pal.card
+            };
+            let radius = if is_active { 10 } else { 18 };
+            sp.rect_filled(srect, CornerRadius::same(radius), fill);
+            sp.rect_stroke(
+                srect,
+                CornerRadius::same(radius),
+                Stroke::new(
+                    1.0,
+                    if is_active { pal.accent } else { pal.border },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            if is_active {
+                let bar = Rect::from_min_size(
+                    Pos2::new(srect.left() - 9.0, srect.center().y - 10.0),
+                    Vec2::new(3.5, 20.0),
+                );
+                sp.rect_filled(bar, CornerRadius::same(255), pal.accent);
+            }
+            let text_col = if is_active {
+                if pal.is_light { Color32::WHITE } else { pal.bg }
+            } else {
+                pal.text
+            };
+            sp.text(
+                srect.center(),
+                egui::Align2::CENTER_CENTER,
+                srv.initials(),
+                egui::FontId::proportional(12.0),
+                text_col,
+            );
+            if is_running_local {
+                let dot = Pos2::new(srect.right() - 4.0, srect.bottom() - 4.0);
+                sp.circle_filled(dot, 4.5, pal.rail);
+                sp.circle_filled(dot, 3.0, Color32::from_rgb(34, 197, 94));
+            }
+            let tip = if is_running_local {
+                format!("{} (Hosting on :{}) — Click to switch · Right-click options", srv.name, srv.local_port)
+            } else {
+                format!("{} — Click to switch · Right-click options", srv.name)
+            };
+            let sresp = sresp.on_hover_text(tip);
+            if sresp.clicked() && !is_active {
+                switch_target = Some(srv.id.clone());
+            }
+            sresp.context_menu(|ui| {
+                if ui.button("Copy Invite Link").clicked() {
+                    copy_invite_target = Some(srv.invite_url.clone());
+                    ui.close();
+                }
+                if srv.id != "hq-main" && ui.button("Remove Server").clicked() {
+                    remove_target = Some(srv.id.clone());
+                    ui.close();
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        // '+' Add or Host Server button
+        let (add_rect, add_resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+        let ap = ui.painter();
+        ap.rect_filled(
+            add_rect,
+            CornerRadius::same(18),
+            if add_resp.hovered() {
+                pal.accent_soft
+            } else {
+                pal.card
+            },
+        );
+        ap.rect_stroke(
+            add_rect,
+            CornerRadius::same(18),
+            Stroke::new(
+                1.0,
+                if add_resp.hovered() { pal.accent } else { pal.border },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        ap.text(
+            add_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "+",
+            egui::FontId::proportional(19.0),
+            if add_resp.hovered() { pal.accent } else { pal.text_dim },
+        );
+        if add_resp
+            .on_hover_text("Join a Server or Host Your Own (:7778+)")
+            .clicked()
+        {
+            app.show_server_modal = true;
+        }
+
+        if let Some(id) = switch_target {
+            app.switch_to_server(&id);
+        }
+        if let Some(inv) = copy_invite_target {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                let _ = cb.set_text(inv);
+            }
+            app.push_toast("Copied server invite link!");
+        }
+        if let Some(id) = remove_target {
+            app.remove_saved_server(&id);
+        }
+
+        ui.add_space(6.0);
+        let (div_rect2, _) = ui.allocate_exact_size(Vec2::new(28.0, 1.0), Sense::hover());
+        ui.painter().rect_filled(div_rect2, 0, pal.border);
+        ui.add_space(6.0);
 
         // Primary tabs
         for (tab, icon, tip) in [

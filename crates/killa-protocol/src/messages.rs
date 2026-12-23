@@ -347,6 +347,15 @@ pub enum ClientMsg {
     AuthLogout {
         session_token: String,
     },
+    /// Seamless cross-server switch using an already-signed-in user identity (accepted on user-hosted servers).
+    AuthFederated {
+        invite_token: String,
+        email: String,
+        username: String,
+        accent_color: [u8; 3],
+        pubkey: [u8; 32],
+        hw_caps: HardwareCapabilities,
+    },
 }
 
 /// Control messages sent from Server -> Client.

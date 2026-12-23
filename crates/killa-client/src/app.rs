@@ -27,6 +27,51 @@ use crate::updater::{UpdateState, UpdaterHandle, DEFAULT_UPDATE_REPO};
 const DEFAULT_VPS_INVITE: &str =
     "killa://92.5.113.142:7777/killa-4a9178d33b96947bf0ce9f0e#0pWglIeiBR2EWvMlWji9BzRFylYrMhLbXiZSbhUSINs";
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedServer {
+    pub id: String,
+    pub name: String,
+    pub invite_url: String,
+    #[serde(default)]
+    pub session_token: String,
+    #[serde(default)]
+    pub is_local_hosted: bool,
+    #[serde(default)]
+    pub local_port: u16,
+}
+
+impl SavedServer {
+    pub fn hq_default() -> Self {
+        Self {
+            id: "hq-main".to_string(),
+            name: "Killa Kiwi HQ".to_string(),
+            invite_url: DEFAULT_VPS_INVITE.to_string(),
+            session_token: String::new(),
+            is_local_hosted: false,
+            local_port: 7777,
+        }
+    }
+
+    pub fn initials(&self) -> String {
+        let words: Vec<&str> = self.name.split_whitespace().collect();
+        if words.len() >= 2 {
+            let a = words[0].chars().next().unwrap_or('K');
+            let b = words[1].chars().next().unwrap_or('K');
+            format!("{a}{b}").to_uppercase()
+        } else {
+            self.name.chars().take(2).collect::<String>().to_uppercase()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerModalTab {
+    #[default]
+    JoinInvite,
+    HostOwn,
+    VpsGuide,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuthScreenMode {
     #[default]
@@ -68,6 +113,10 @@ struct ClientPrefs {
     auth_email: String,
     #[serde(default)]
     auth_session_token: String,
+    #[serde(default)]
+    saved_servers: Vec<SavedServer>,
+    #[serde(default)]
+    active_server_id: String,
 }
 
 fn default_master_output_volume() -> f32 {
@@ -145,6 +194,16 @@ pub struct KillaApp {
     pub active_invite: Option<InviteLink>,
     pub net: Option<NetHandle>,
     pub local_server_shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    pub hosted_servers: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    pub saved_servers: Vec<SavedServer>,
+    pub active_server_id: String,
+    pub show_server_modal: bool,
+    pub server_modal_tab: ServerModalTab,
+    pub join_server_name_draft: String,
+    pub join_server_invite_draft: String,
+    pub host_server_name_draft: String,
+    pub host_server_port_draft: String,
+    pub host_server_public_host_draft: String,
 
     // Identity & E2EE
     pub identity_keys: IdentityKeyPair,
@@ -331,6 +390,26 @@ impl KillaApp {
             .as_ref()
             .map(|p| p.auth_session_token.clone())
             .unwrap_or_default();
+        let mut saved_servers = saved
+            .as_ref()
+            .map(|p| p.saved_servers.clone())
+            .unwrap_or_default();
+        if saved_servers.is_empty() {
+            let mut hq = SavedServer::hq_default();
+            hq.session_token = auth_session_token.clone();
+            saved_servers.push(hq);
+        } else if !auth_session_token.is_empty() {
+            if let Some(hq) = saved_servers.iter_mut().find(|s| s.id == "hq-main") {
+                if hq.session_token.is_empty() {
+                    hq.session_token = auth_session_token.clone();
+                }
+            }
+        }
+        let active_server_id = saved
+            .as_ref()
+            .map(|p| p.active_server_id.clone())
+            .filter(|id| !id.is_empty() && saved_servers.iter().any(|s| &s.id == id))
+            .unwrap_or_else(|| saved_servers[0].id.clone());
         let my_accent = ui_custom.avatar_rgb;
 
         install_system_fallback_fonts(&cc.egui_ctx);
@@ -389,6 +468,16 @@ impl KillaApp {
             active_invite: None,
             net: None,
             local_server_shutdown: None,
+            hosted_servers: HashMap::new(),
+            saved_servers,
+            active_server_id,
+            show_server_modal: false,
+            server_modal_tab: ServerModalTab::JoinInvite,
+            join_server_name_draft: String::new(),
+            join_server_invite_draft: String::new(),
+            host_server_name_draft: "My Killa Squad".into(),
+            host_server_port_draft: "7778".into(),
+            host_server_public_host_draft: "127.0.0.1".into(),
             identity_keys: IdentityKeyPair::generate(),
             room_cipher: None,
             e2ee_enabled: true,
@@ -662,6 +751,8 @@ impl KillaApp {
             hotkeys: self.hotkeys.clone(),
             auth_email: self.auth_email.clone(),
             auth_session_token: self.auth_session_token.clone(),
+            saved_servers: self.saved_servers.clone(),
+            active_server_id: self.active_server_id.clone(),
         };
         if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
             let _ = std::fs::write(path, json);
@@ -937,6 +1028,196 @@ impl KillaApp {
         self.push_toast("Signed out.");
     }
 
+    /// Switch seamlessly to another saved server while logged in, keeping the exact same user account!
+    pub fn switch_to_server(&mut self, server_id: &str) {
+        let Some(srv) = self.saved_servers.iter().find(|s| s.id == server_id).cloned() else {
+            return;
+        };
+        if self.connected && self.active_server_id == srv.id {
+            return;
+        }
+        let Ok(invite) = InviteLink::parse(srv.invite_url.trim()) else {
+            self.push_toast(format!("Invalid invite link for {}", srv.name));
+            return;
+        };
+
+        // Cleanly tear down current room connection without killing any hosted servers or user identity!
+        self.media.stop_streaming();
+        self.is_streaming = false;
+        if let Some(net) = self.net.take() {
+            let _ = net.cmd_tx.send(NetCommand::Disconnect);
+        }
+        self.connected = false;
+        self.active_server_id = srv.id.clone();
+        self.invite_input = srv.invite_url.clone();
+        self.server_name = srv.name.clone();
+        self.my_user_id = None;
+        self.my_voice_channel = None;
+        self.channels.clear();
+        self.users.clear();
+        self.offline_members.clear();
+        self.messages_by_channel.clear();
+        self.video_textures.clear();
+        self.focused_stream = None;
+        self.pip_streams.clear();
+        self.sync_media_runtime();
+
+        // Pick best seamless login for the target server using the SAME logged-in user!
+        let msg = if !srv.session_token.trim().is_empty() {
+            ClientMsg::AuthSession {
+                invite_token: invite.token.clone(),
+                session_token: srv.session_token.clone(),
+                pubkey: self.identity_keys.public_bytes(),
+                hw_caps: self.media.hw_caps.clone(),
+            }
+        } else if !self.auth_email.trim().is_empty() || !self.username.trim().is_empty() {
+            ClientMsg::AuthFederated {
+                invite_token: invite.token.clone(),
+                email: self.auth_email.trim().to_string(),
+                username: self.username.trim().to_string(),
+                accent_color: self.my_accent,
+                pubkey: self.identity_keys.public_bytes(),
+                hw_caps: self.media.hw_caps.clone(),
+            }
+        } else {
+            self.auth_mode = AuthScreenMode::SignIn;
+            self.save_prefs();
+            return;
+        };
+        self.send_or_spawn_auth(invite, msg, &format!("Switching to {}...", srv.name));
+    }
+
+    /// Add an external server by invite link and immediately switch into it using the same user!
+    pub fn add_and_join_server(&mut self, custom_name: String, invite_url: String) {
+        let trimmed = invite_url.trim().to_string();
+        let Ok(parsed) = InviteLink::parse(&trimmed) else {
+            self.push_toast("Invalid killa:// invite link!");
+            return;
+        };
+        // If already saved, just switch to it!
+        if let Some(existing) = self
+            .saved_servers
+            .iter()
+            .find(|s| s.invite_url.trim() == trimmed)
+            .cloned()
+        {
+            self.show_server_modal = false;
+            self.switch_to_server(&existing.id);
+            return;
+        }
+        let id = format!("srv-{}", uuid::Uuid::new_v4().simple());
+        let display = if custom_name.trim().is_empty() {
+            format!("{}:{}", parsed.host, parsed.port)
+        } else {
+            custom_name.trim().to_string()
+        };
+        self.saved_servers.push(SavedServer {
+            id: id.clone(),
+            name: display,
+            invite_url: trimmed,
+            session_token: String::new(),
+            is_local_hosted: false,
+            local_port: parsed.port,
+        });
+        self.save_prefs();
+        self.show_server_modal = false;
+        self.join_server_name_draft.clear();
+        self.join_server_invite_draft.clear();
+        self.switch_to_server(&id);
+    }
+
+    /// Create and host a brand-new isolated `killa-server` on a chosen UDP port right inside the app,
+    /// copy its shareable Invite Link, and switch into it as the same logged-in user!
+    pub fn create_and_host_own_server(&mut self) {
+        let name = self.host_server_name_draft.trim().to_string();
+        let name = if name.is_empty() {
+            "My Killa Server".to_string()
+        } else {
+            name
+        };
+        let port: u16 = self
+            .host_server_port_draft
+            .trim()
+            .parse::<u16>()
+            .unwrap_or(7778)
+            .max(1024);
+        let pub_host = self.host_server_public_host_draft.trim().to_string();
+        let pub_host = if pub_host.is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            pub_host
+        };
+        let slug: String = name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .take(18)
+            .collect::<String>()
+            .to_lowercase();
+        let slug = if slug.is_empty() { "custom".into() } else { slug };
+        let data_dir = directories::ProjectDirs::from("com", "KillaKiwi", "HostedServers")
+            .map(|p| p.data_dir().join(format!("{slug}-{port}")))
+            .unwrap_or_else(|| PathBuf::from(format!("./killa-hosted-{slug}-{port}")));
+
+        let opts = killa_server::ServerConfigOpts {
+            bind_addr: format!("0.0.0.0:{port}").parse().unwrap(),
+            public_host: pub_host,
+            server_name: name.clone(),
+            data_dir,
+            invite_token: None,
+            max_upload_mb: 100,
+            egress_quota_gb: 10240,
+            update_repo: self.effective_update_repo(),
+            require_auth: true,
+            allow_federated: true,
+        };
+        match self.rt.block_on(killa_server::start_server(opts)) {
+            Ok(running) => {
+                let url = running.invite.format_url();
+                let id = format!("hosted-{slug}-{port}");
+                self.hosted_servers.insert(id.clone(), running.shutdown_tx);
+                if let Some(existing) = self.saved_servers.iter_mut().find(|s| s.id == id) {
+                    existing.name = name.clone();
+                    existing.invite_url = url.clone();
+                    existing.is_local_hosted = true;
+                    existing.local_port = port;
+                } else {
+                    self.saved_servers.push(SavedServer {
+                        id: id.clone(),
+                        name: name.clone(),
+                        invite_url: url.clone(),
+                        session_token: String::new(),
+                        is_local_hosted: true,
+                        local_port: port,
+                    });
+                }
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(url);
+                }
+                self.save_prefs();
+                self.show_server_modal = false;
+                self.push_toast(format!("Hosted '{name}' on UDP :{port} — Invite copied!"));
+                self.switch_to_server(&id);
+            }
+            Err(e) => {
+                self.push_toast(format!("Could not start server on :{port}: {e}"));
+            }
+        }
+    }
+
+    pub fn remove_saved_server(&mut self, server_id: &str) {
+        if server_id == "hq-main" {
+            return;
+        }
+        if let Some(tx) = self.hosted_servers.remove(server_id) {
+            let _ = tx.send(());
+        }
+        self.saved_servers.retain(|s| s.id != server_id);
+        if self.active_server_id == server_id {
+            self.switch_to_server("hq-main");
+        }
+        self.save_prefs();
+    }
+
     pub fn start_local_server_and_connect(&mut self) {
         let data_dir = directories::ProjectDirs::from("com", "KillaKiwi", "LocalServer")
             .map(|p| p.data_dir().to_path_buf())
@@ -951,6 +1232,7 @@ impl KillaApp {
             egress_quota_gb: 10240,
             update_repo: String::new(),
             require_auth: false,
+            allow_federated: true,
         };
         match self.rt.block_on(killa_server::start_server(opts)) {
             Ok(running) => {
@@ -1405,7 +1687,16 @@ impl KillaApp {
                 email,
                 username,
             } => {
-                self.auth_session_token = session_token;
+                if self.active_server_id == "hq-main" || self.auth_session_token.is_empty() {
+                    self.auth_session_token = session_token.clone();
+                }
+                if let Some(srv) = self
+                    .saved_servers
+                    .iter_mut()
+                    .find(|s| s.id == self.active_server_id)
+                {
+                    srv.session_token = session_token;
+                }
                 self.auth_email = email;
                 self.username = username;
                 self.auth_password.clear();
@@ -1447,6 +1738,13 @@ impl KillaApp {
                 self.status_error = None;
                 self.auth_info_msg = None;
                 self.my_user_id = Some(user_id);
+                if let Some(srv) = self
+                    .saved_servers
+                    .iter_mut()
+                    .find(|s| s.id == self.active_server_id)
+                {
+                    srv.name = server_name.clone();
+                }
                 self.server_name = server_name;
                 self.channels = channels;
                 self.users = users;
@@ -1689,6 +1987,189 @@ impl eframe::App for KillaApp {
 
             crate::ui::telemetry::show_overlay(self, &ctx);
             crate::ui::stage::render_pip_viewports(self, &ctx);
+        }
+
+        // Add / Host Server modal (multi-server switching while logged in!)
+        if self.show_server_modal {
+            let pal = self.palette();
+            egui::Window::new("Servers — Join or Host Your Own")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(460.0)
+                .max_width(460.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(pal.panel)
+                        .stroke(Stroke::new(1.0, pal.border_strong))
+                        .corner_radius(CornerRadius::same(14))
+                        .shadow(card_shadow(&pal))
+                        .inner_margin(egui::Margin::same(18)),
+                )
+                .show(&ctx, |ui| {
+                    segmented_pill_frame(&pal).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (tab, lbl) in [
+                                (ServerModalTab::JoinInvite, "Join by Invite"),
+                                (ServerModalTab::HostOwn, "Host My Own"),
+                                (ServerModalTab::VpsGuide, "VPS Self-Host"),
+                            ] {
+                                if segmented_button(ui, lbl, self.server_modal_tab == tab, &pal)
+                                    .clicked()
+                                {
+                                    self.server_modal_tab = tab;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(12.0);
+
+                    match self.server_modal_tab {
+                        ServerModalTab::JoinInvite => {
+                            ui.label(
+                                RichText::new("Paste any friend's killa:// invite link — you'll join using your exact same logged-in account.")
+                                    .size(11.5)
+                                    .color(pal.text_dim),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("SERVER LABEL (OPTIONAL)").size(10.0).strong().color(pal.text_dim));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.join_server_name_draft)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("e.g. Alex's Server"),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("INVITE LINK").size(10.0).strong().color(pal.text_dim));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.join_server_invite_draft)
+                                        .desired_width(340.0)
+                                        .hint_text("killa://host:port/token#pin"),
+                                );
+                                if ui.button("Paste").clicked() {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        if let Ok(t) = cb.get_text() {
+                                            self.join_server_invite_draft = t.trim().to_string();
+                                        }
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Join & Switch Server")
+                                                .strong()
+                                                .color(if pal.is_light {
+                                                    egui::Color32::WHITE
+                                                } else {
+                                                    pal.bg
+                                                }),
+                                        )
+                                        .fill(pal.accent)
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    let n = self.join_server_name_draft.clone();
+                                    let u = self.join_server_invite_draft.clone();
+                                    self.add_and_join_server(n, u);
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.show_server_modal = false;
+                                }
+                            });
+                        }
+                        ServerModalTab::HostOwn => {
+                            ui.label(
+                                RichText::new("Spin up your own dedicated Killa Kiwi server right on this PC on any UDP port (e.g. 7778) so it runs alongside HQ (:7777)!")
+                                    .size(11.5)
+                                    .color(pal.text_dim),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("SERVER NAME").size(10.0).strong().color(pal.text_dim));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.host_server_name_draft)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("My Killa Squad"),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("UDP PORT").size(10.0).strong().color(pal.text_dim));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.host_server_port_draft)
+                                            .desired_width(110.0)
+                                            .hint_text("7778"),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new("PUBLIC / LAN IP OR DOMAIN").size(10.0).strong().color(pal.text_dim));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.host_server_public_host_draft)
+                                            .desired_width(280.0)
+                                            .hint_text("127.0.0.1 or your IP"),
+                                    );
+                                });
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Create, Launch & Copy Invite")
+                                                .strong()
+                                                .color(if pal.is_light {
+                                                    egui::Color32::WHITE
+                                                } else {
+                                                    pal.bg
+                                                }),
+                                        )
+                                        .fill(pal.accent)
+                                        .corner_radius(CornerRadius::same(8)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.create_and_host_own_server();
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    self.show_server_modal = false;
+                                }
+                            });
+                        }
+                        ServerModalTab::VpsGuide => {
+                            ui.label(
+                                RichText::new("Run a 24/7 Killa Kiwi server on any Linux VPS (Oracle Cloud Free Tier, Hetzner, etc.) on any UDP port:")
+                                    .size(11.5)
+                                    .color(pal.text_dim),
+                            );
+                            ui.add_space(8.0);
+                            let cmd = "curl -fsSL -o killa-server https://github.com/Matei2010/killa-kiwi/releases/latest/download/killa-server-linux-x86_64 && chmod +x killa-server && ./killa-server --bind 0.0.0.0:7778 --public-host YOUR_IP --name \"My Server\" --allow-federated";
+                            egui::Frame::new()
+                                .fill(pal.bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(cmd).monospace().size(10.5).color(pal.accent));
+                                });
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("Copy VPS Command").clicked() {
+                                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                                        let _ = cb.set_text(cmd.to_string());
+                                    }
+                                    self.push_toast("Copied VPS self-host command!");
+                                }
+                                if ui.button("Close").clicked() {
+                                    self.show_server_modal = false;
+                                }
+                            });
+                        }
+                    }
+                });
         }
 
         // Create channel modal

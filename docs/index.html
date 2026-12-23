@@ -1,0 +1,881 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="kiwi-dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KILLA KIWI — 120FPS Pure-Rust Voice, Streaming &amp; E2EE Chat</title>
+  <meta name="description" content="Pure-Rust 120 FPS zero-transcode QUIC SFU voice, screen streaming, and end-to-end encrypted chat for Windows, Android, and self-hosted Linux servers." />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("killa-theme");
+        var valid = ["kiwi-dark", "midnight", "crimson", "energy", "dry-light"];
+        if (saved && valid.indexOf(saved) !== -1) {
+          document.documentElement.setAttribute("data-theme", saved);
+          document.querySelector('meta[name="color-scheme"]').content = saved === "dry-light" ? "light" : "dark";
+        } else {
+          document.querySelector('meta[name="color-scheme"]').content = "dark";
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0a0c0d;
+      --rail: #0e1113;
+      --panel: #121619;
+      --card: #181d21;
+      --card-hover: #21282e;
+      --border: #262e35;
+      --border-strong: #36424c;
+      --text: #f3f5f7;
+      --text-dim: #8e9aa4;
+      --crimson: #ef233c;
+      --crimson-soft: rgba(239, 35, 60, 0.16);
+      --accent: #a3e600;
+      --accent-fg: #0a0c0d;
+      --accent-soft: rgba(163, 230, 0, 0.14);
+      --shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+      --radius: 14px;
+      --font-sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      --font-mono: "Consolas", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    :root:has(> head > meta[name="color-scheme"][content="dark"]) { color-scheme: dark; }
+    :root:has(> head > meta[name="color-scheme"][content="light"]) { color-scheme: light; }
+
+    html[data-theme="midnight"] {
+      --bg: #0a0e1a;
+      --rail: #0d1222;
+      --panel: #101728;
+      --card: #172036;
+      --card-hover: #1e2b48;
+      --border: #253455;
+      --border-strong: #334873;
+      --text: #f0f4ff;
+      --text-dim: #8b9dc3;
+      --crimson: #f43f5e;
+      --crimson-soft: rgba(244, 63, 94, 0.16);
+      --accent: #22d3ee;
+      --accent-fg: #0a0e1a;
+      --accent-soft: rgba(34, 211, 238, 0.15);
+    }
+
+    html[data-theme="crimson"] {
+      --bg: #0e090c;
+      --rail: #130c10;
+      --panel: #181016;
+      --card: #22161f;
+      --card-hover: #2d1d29;
+      --border: #3a2434;
+      --border-strong: #54344b;
+      --text: #fff1f6;
+      --text-dim: #b593a8;
+      --crimson: #ff4d6d;
+      --crimson-soft: rgba(255, 77, 109, 0.18);
+      --accent: #ff2e63;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(255, 46, 99, 0.16);
+    }
+
+    html[data-theme="energy"] {
+      --bg: #0e0b09;
+      --rail: #130f0c;
+      --panel: #17120e;
+      --card: #211a14;
+      --card-hover: #2b221a;
+      --border: #3b2e23;
+      --border-strong: #574434;
+      --text: #fff8f0;
+      --text-dim: #b8a494;
+      --crimson: #e63946;
+      --crimson-soft: rgba(230, 57, 70, 0.16);
+      --accent: #ffb703;
+      --accent-fg: #0e0b09;
+      --accent-soft: rgba(255, 183, 3, 0.16);
+    }
+
+    html[data-theme="dry-light"] {
+      --bg: #f5f6f4;
+      --rail: #e8eae6;
+      --panel: #eff1ed;
+      --card: #ffffff;
+      --card-hover: #f2f4f0;
+      --border: #dce0da;
+      --border-strong: #bfc6bc;
+      --text: #141816;
+      --text-dim: #5f6b64;
+      --crimson: #dc2626;
+      --crimson-soft: rgba(220, 38, 38, 0.11);
+      --accent: #5a9a00;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(90, 154, 0, 0.12);
+      --shadow: 0 14px 36px rgba(15, 23, 20, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      min-height: 100%;
+    }
+
+    /* Ambient dual-corner radial glow matching Killa Kiwi desktop Connect screen */
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+      background:
+        radial-gradient(640px circle at 10% 8%, var(--accent-soft), transparent 62%),
+        radial-gradient(620px circle at 92% 88%, var(--crimson-soft), transparent 62%);
+    }
+
+    .shell {
+      position: relative;
+      z-index: 1;
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 20px 20px 72px;
+    }
+
+    /* Top app-style bar */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 36px;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .pill-accent {
+      background: var(--accent-soft);
+      border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+      color: var(--accent);
+    }
+
+    .pill-mono {
+      font-family: var(--font-mono);
+    }
+
+    .segmented {
+      display: inline-flex;
+      flex-wrap: wrap;
+      gap: 3px;
+      padding: 4px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+    }
+
+    .seg-btn {
+      appearance: none;
+      border: none;
+      background: transparent;
+      color: var(--text-dim);
+      font: 600 12px/1 var(--font-sans);
+      padding: 7px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .seg-btn:hover { color: var(--text); background: var(--card-hover); }
+    .seg-btn[aria-pressed="true"] {
+      background: var(--accent);
+      color: var(--accent-fg);
+    }
+
+    /* Hero card matching Killa Kiwi Connect screen */
+    .hero {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      box-shadow: var(--shadow);
+      padding: 44px 32px 36px;
+      text-align: center;
+      margin-bottom: 28px;
+    }
+
+    .brand-row {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 18px;
+      margin-bottom: 8px;
+    }
+
+    .brand-title {
+      font-size: clamp(40px, 7vw, 62px);
+      font-weight: 900;
+      letter-spacing: 0.04em;
+      line-height: 1;
+      color: var(--crimson);
+      margin: 0;
+      text-shadow: 0 3px 22px var(--crimson-soft);
+    }
+
+    .brand-sub {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      margin-top: 6px;
+    }
+
+    .dry-badge {
+      background: var(--crimson);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      padding: 4px 12px;
+      border-radius: 999px;
+    }
+
+    .kiwi-word {
+      color: var(--accent);
+      font-size: 15px;
+      font-weight: 800;
+      letter-spacing: 0.14em;
+    }
+
+    .hero-tagline {
+      margin: 14px auto 18px;
+      max-width: 660px;
+      color: var(--text-dim);
+      font-size: 15px;
+      line-height: 1.55;
+    }
+
+    .spec-badges {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 8px;
+      margin-bottom: 26px;
+    }
+
+    /* Download cards grid */
+    .download-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 16px;
+      text-align: left;
+      margin-top: 12px;
+    }
+
+    .dl-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.15s, transform 0.15s;
+    }
+
+    .dl-card:hover {
+      border-color: var(--border-strong);
+      transform: translateY(-2px);
+    }
+
+    .dl-card.primary {
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+    }
+
+    .dl-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .dl-title {
+      font-size: 17px;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .dl-meta {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-dim);
+    }
+
+    .dl-desc {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-dim);
+      line-height: 1.45;
+      flex: 1;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-size: 13.5px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: filter 0.15s, background 0.15s;
+    }
+
+    .btn:hover { filter: brightness(1.08); }
+    .btn-crimson { background: var(--crimson); color: #ffffff; }
+    .btn-accent { background: var(--accent); color: var(--accent-fg); }
+    .btn-subtle {
+      background: var(--panel);
+      border-color: var(--border);
+      color: var(--text);
+    }
+
+    /* Section cards */
+    .section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 26px;
+      margin-bottom: 24px;
+    }
+
+    .section-eyebrow {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin: 0 0 6px;
+    }
+
+    .section h2 {
+      margin: 0 0 10px;
+      font-size: 22px;
+      font-weight: 800;
+    }
+
+    .section-lead {
+      margin: 0 0 20px;
+      color: var(--text-dim);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    .feature-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 14px;
+    }
+
+    .feat {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+
+    .feat h3 {
+      margin: 0 0 6px;
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .feat p {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-dim);
+      line-height: 1.45;
+    }
+
+    /* Code box for Self-Host */
+    .code-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .code-box code {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--accent);
+      word-break: break-all;
+      flex: 1;
+      min-width: 240px;
+    }
+
+    .host-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .host-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      flex: 1;
+      min-width: 150px;
+    }
+
+    .host-field label {
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      color: var(--text-dim);
+      text-transform: uppercase;
+    }
+
+    .host-field input {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+      color: var(--text);
+      font: 500 13px var(--font-mono);
+    }
+
+    /* Native accessible accordion per Modern Web Guidance */
+    .accordion {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .accordion details {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    .accordion summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 14px 16px;
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 14px;
+      user-select: none;
+    }
+
+    .accordion summary::-webkit-details-marker { display: none; }
+
+    .accordion summary::before {
+      content: "▾";
+      display: inline-block;
+      color: var(--accent);
+      font-size: 14px;
+      transform: rotate(-90deg);
+    }
+
+    .accordion details[open] > summary::before {
+      transform: rotate(0deg);
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .accordion summary::before { transition: transform 0.2s ease; }
+      .accordion details::details-content {
+        transition: block-size 0.28s ease-in-out, content-visibility 0.28s ease-in-out allow-discrete;
+      }
+    }
+
+    .accordion details::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+
+    .accordion details:not([open])::details-content {
+      block-size: 0;
+    }
+
+    .rel-body {
+      padding: 0 18px 16px 34px;
+      color: var(--text-dim);
+      font-size: 13px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+    }
+
+    .rel-date {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-dim);
+    }
+
+    footer {
+      text-align: center;
+      color: var(--text-dim);
+      font-size: 12px;
+      margin-top: 28px;
+    }
+
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="pill pill-accent pill-mono" id="latest-ver-pill">Checking latest release...</span>
+        <a class="pill" href="https://github.com/Matei2010/killa-kiwi" target="_blank" rel="noopener">GitHub Repo</a>
+      </div>
+      <div class="segmented" role="group" aria-label="Theme Style">
+        <button type="button" class="seg-btn" data-set-theme="kiwi-dark" aria-pressed="true">Kiwi Dark</button>
+        <button type="button" class="seg-btn" data-set-theme="midnight" aria-pressed="false">Midnight</button>
+        <button type="button" class="seg-btn" data-set-theme="crimson" aria-pressed="false">Crimson</button>
+        <button type="button" class="seg-btn" data-set-theme="energy" aria-pressed="false">Energy</button>
+        <button type="button" class="seg-btn" data-set-theme="dry-light" aria-pressed="false">Dry Light</button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" aria-label="Download Killa Kiwi">
+        <div class="brand-row">
+          <svg width="46" height="46" viewBox="0 0 48 48" aria-hidden="true">
+            <circle cx="24" cy="24" r="21" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="2.5"/>
+            <circle cx="24" cy="24" r="14" fill="var(--accent)"/>
+            <circle cx="24" cy="24" r="6" fill="var(--bg)"/>
+            <g fill="var(--bg)">
+              <circle cx="24" cy="14" r="1.7"/><circle cx="31" cy="17" r="1.7"/>
+              <circle cx="34" cy="24" r="1.7"/><circle cx="31" cy="31" r="1.7"/>
+              <circle cx="24" cy="34" r="1.7"/><circle cx="17" cy="31" r="1.7"/>
+              <circle cx="14" cy="24" r="1.7"/><circle cx="17" cy="17" r="1.7"/>
+            </g>
+          </svg>
+          <div>
+            <h1 class="brand-title">KILLA</h1>
+            <div class="brand-sub">
+              <span class="dry-badge" id="theme-badge">DRY</span>
+              <span class="kiwi-word" id="theme-sub">KIWI</span>
+            </div>
+          </div>
+          <svg width="36" height="36" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z" fill="var(--crimson)"/>
+          </svg>
+        </div>
+
+        <p class="hero-tagline">
+          Pure-Rust 120 FPS zero-transcode QUIC SFU voice, screen streaming &amp; end-to-end encrypted chat.
+          Per-participant quality &amp; audio DSP, email-verified accounts, multi-server switching, and instant 30s replay clips.
+        </p>
+
+        <div class="spec-badges">
+          <span class="pill pill-mono">120 FPS NVENC / AMF / QSV</span>
+          <span class="pill pill-mono">510 kbps Stereo Opus + RNNoise</span>
+          <span class="pill pill-mono">ChaCha20-Poly1305 E2EE</span>
+          <span class="pill pill-mono">Auto-Updating Releases</span>
+        </div>
+
+        <div class="download-grid">
+          <article class="dl-card primary">
+            <div class="dl-head">
+              <h2 class="dl-title">Windows Desktop</h2>
+              <span class="pill pill-accent pill-mono" id="win-ver">Latest</span>
+            </div>
+            <p class="dl-desc">
+              Full 120 FPS streaming, live mouse cursor, 30s Desktop/App+Mic MKV clips, 8 themes, customizable hotkeys, Spotify &amp; Game Rich Presence, in-app server hosting, and 1-click auto-updates.
+            </p>
+            <div class="dl-meta" id="win-meta">killa-client.exe · Windows 10/11 x64</div>
+            <a class="btn btn-crimson" id="win-dl" href="https://github.com/Matei2010/killa-kiwi/releases/latest/download/killa-client.exe">
+              Download for Windows (.exe)
+            </a>
+          </article>
+
+          <article class="dl-card">
+            <div class="dl-head">
+              <h2 class="dl-title">Android Mobile</h2>
+              <span class="pill pill-accent pill-mono" id="apk-ver">Latest</span>
+            </div>
+            <p class="dl-desc">
+              Native Jetpack Compose app with our ARM64 Rust QUIC + E2EE engine, email accounts, multi-server switcher, live VPS server monitor, 5 themes, and built-in in-app auto-updater.
+            </p>
+            <div class="dl-meta" id="apk-meta">killa-kiwi-android.apk · Android 8.0+ ARM64</div>
+            <a class="btn btn-accent" id="apk-dl" href="https://github.com/Matei2010/killa-kiwi/releases/latest">
+              Download Android APK
+            </a>
+          </article>
+
+          <article class="dl-card">
+            <div class="dl-head">
+              <h2 class="dl-title">Self-Host Linux Server</h2>
+              <span class="pill pill-mono" id="srv-ver">Static musl</span>
+            </div>
+            <p class="dl-desc">
+              Single 6 MB static binary for any Linux VPS (runs comfortably on 1 GB RAM Free Tier!). Host your own squad server on any UDP port (<code>:7777</code>, <code>:7778</code>, etc.).
+            </p>
+            <div class="dl-meta" id="srv-meta">killa-server-linux-x86_64 · Zero dependencies</div>
+            <a class="btn btn-subtle" id="srv-dl" href="https://github.com/Matei2010/killa-kiwi/releases/latest/download/killa-server-linux-x86_64">
+              Download Linux Server Binary
+            </a>
+          </article>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="features-heading">
+        <p class="section-eyebrow">Built in Pure Rust</p>
+        <h2 id="features-heading">Everything Your Squad Needs — Zero Bloat</h2>
+        <p class="section-lead">No Electron RAM hog, no Nitro paywalls, and full control for every participant.</p>
+        <div class="feature-grid">
+          <div class="feat">
+            <h3>120 FPS Zero-Transcode SFU</h3>
+            <p>Hardware AV1 / HEVC / H.264 with temporal layering so every viewer independently picks 30, 60, or 120 FPS and Source vs Saver quality.</p>
+          </div>
+          <div class="feat">
+            <h3>Studio 510 kbps Audio + 500% Boost</h3>
+            <p>Independent sender &amp; receiver RNNoise / Killa Ultra AI noise cancellation, per-friend volume up to 500%, and built-in soft-clipping protection.</p>
+          </div>
+          <div class="feat">
+            <h3>Multi-Server &amp; Same Account</h3>
+            <p>Switch between Killa Kiwi HQ (<code>:7777</code>), your own PC-hosted servers (<code>:7778+</code>), or friends' VPS servers in 1 click using the exact same verified account.</p>
+          </div>
+          <div class="feat">
+            <h3>30s Replay Clips + Custom Hotkeys</h3>
+            <p>Instant multi-track <code>.mkv</code> clips recording Whole Desktop or Captured App audio + optional Mic, triggered by your own custom global hotkeys.</p>
+          </div>
+          <div class="feat">
+            <h3>Live VPS Resource Monitor</h3>
+            <p>Track server CPU %, Load Avg, RAM, Swap, Disk storage, live Internet RX/TX speed, and monthly quota right inside Desktop and Android.</p>
+          </div>
+          <div class="feat">
+            <h3>8 Themes, Spotify &amp; Game Activity</h3>
+            <p>Live anti-cheat-safe detection for 40+ games, zero-config Spotify mini-player with media controls, Auto-Away presence, and custom RGB theming.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="host-heading">
+        <p class="section-eyebrow">Host Your Own Server</p>
+        <h2 id="host-heading">Launch Your Own Killa Kiwi Server on Any Port</h2>
+        <p class="section-lead">
+          Host straight inside the Windows app (click <strong>+</strong> on the left server rail → <em>Host My Own</em>), or run a 24/7 server on any Linux VPS with the generator below. Friends join with one click using their existing Killa Kiwi account!
+        </p>
+
+        <div class="host-controls">
+          <div class="host-field">
+            <label for="h-name">Server Name</label>
+            <input id="h-name" type="text" value="My Killa Squad" />
+          </div>
+          <div class="host-field">
+            <label for="h-port">UDP Port</label>
+            <input id="h-port" type="number" value="7778" min="1024" max="65535" />
+          </div>
+          <div class="host-field">
+            <label for="h-ip">Public IP or Domain</label>
+            <input id="h-ip" type="text" value="YOUR_SERVER_IP" />
+          </div>
+        </div>
+
+        <div class="code-box">
+          <code id="host-cmd"></code>
+          <button type="button" class="btn btn-accent" id="copy-host-cmd">Copy Command</button>
+        </div>
+      </section>
+
+      <section class="section" aria-labelledby="changelog-heading">
+        <p class="section-eyebrow">Live GitHub Releases Feed</p>
+        <h2 id="changelog-heading">Release History &amp; Automatic Version Tracker</h2>
+        <p class="section-lead" id="release-status">Fetching latest versions from GitHub Releases...</p>
+        <div class="accordion" id="releases-list"></div>
+      </section>
+    </main>
+
+    <footer>
+      Killa Kiwi · Pure-Rust QUIC SFU &amp; E2EE Chat ·
+      <a href="https://github.com/Matei2010/killa-kiwi/releases" target="_blank" rel="noopener">All GitHub Releases</a>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const REPO = "Matei2010/killa-kiwi";
+      const THEME_LABELS = {
+        "kiwi-dark": ["DRY", "KIWI"],
+        "midnight": ["MIDNIGHT", "CYAN"],
+        "crimson": ["CYBER", "CRIMSON"],
+        "energy": ["ENERGY", "120HZ"],
+        "dry-light": ["DRY", "KIWI"]
+      };
+
+      function applyTheme(theme) {
+        document.documentElement.setAttribute("data-theme", theme);
+        const meta = document.querySelector('meta[name="color-scheme"]');
+        if (meta) meta.content = theme === "dry-light" ? "light" : "dark";
+        const pair = THEME_LABELS[theme] || ["DRY", "KIWI"];
+        document.getElementById("theme-badge").textContent = pair[0];
+        document.getElementById("theme-sub").textContent = pair[1];
+        document.querySelectorAll("[data-set-theme]").forEach(btn => {
+          btn.setAttribute("aria-pressed", btn.dataset.setTheme === theme ? "true" : "false");
+        });
+        try { localStorage.setItem("killa-theme", theme); } catch (e) {}
+      }
+
+      const initialTheme = document.documentElement.getAttribute("data-theme") || "kiwi-dark";
+      applyTheme(initialTheme);
+
+      document.querySelectorAll("[data-set-theme]").forEach(btn => {
+        btn.addEventListener("click", () => applyTheme(btn.dataset.setTheme));
+      });
+
+      window.addEventListener("storage", (ev) => {
+        if (ev.key === "killa-theme" && ev.newValue) applyTheme(ev.newValue);
+      });
+
+      // Live Self-Host Command Builder
+      function updateHostCmd() {
+        const name = (document.getElementById("h-name").value || "My Killa Squad").replace(/"/g, "");
+        const port = document.getElementById("h-port").value || "7778";
+        const ip = (document.getElementById("h-ip").value || "YOUR_SERVER_IP").trim();
+        document.getElementById("host-cmd").textContent =
+          `curl -fsSL -o killa-server https://github.com/${REPO}/releases/latest/download/killa-server-linux-x86_64 && chmod +x killa-server && ./killa-server --bind 0.0.0.0:${port} --public-host ${ip} --name "${name}" --allow-federated`;
+      }
+      ["h-name", "h-port", "h-ip"].forEach(id => {
+        document.getElementById(id).addEventListener("input", updateHostCmd);
+      });
+      updateHostCmd();
+
+      document.getElementById("copy-host-cmd").addEventListener("click", async () => {
+        const txt = document.getElementById("host-cmd").textContent;
+        const btn = document.getElementById("copy-host-cmd");
+        try {
+          await navigator.clipboard.writeText(txt);
+          btn.textContent = "Copied!";
+          setTimeout(() => { btn.textContent = "Copy Command"; }, 1800);
+        } catch (e) {
+          btn.textContent = "Select & Ctrl+C";
+        }
+      });
+
+      function fmtBytes(b) {
+        if (!b) return "";
+        return (b / (1024 * 1024)).toFixed(1) + " MB";
+      }
+
+      // Auto-sync live versions & direct downloads from GitHub Releases API
+      async function loadReleases() {
+        const statusEl = document.getElementById("release-status");
+        const listEl = document.getElementById("releases-list");
+        try {
+          const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=10`, {
+            headers: { "Accept": "application/vnd.github+json" }
+          });
+          if (!res.ok) throw new Error("GitHub API HTTP " + res.status);
+          const releases = await res.json();
+          if (!Array.isArray(releases) || releases.length === 0) throw new Error("No releases found");
+
+          const latest = releases[0];
+          const tag = latest.tag_name || "latest";
+          const pubDate = latest.published_at ? new Date(latest.published_at).toLocaleDateString() : "";
+          document.getElementById("latest-ver-pill").textContent = `Latest: ${tag}`;
+          statusEl.textContent = `Automatically synced with GitHub Releases · Showing ${releases.length} releases (latest ${tag}, ${pubDate}).`;
+
+          // Find best matching assets across latest (falling back to most recent release containing each binary)
+          function findAsset(predicate) {
+            for (const rel of releases) {
+              const found = (rel.assets || []).find(predicate);
+              if (found) return { asset: found, tag: rel.tag_name };
+            }
+            return null;
+          }
+
+          const win = findAsset(a => a.name.toLowerCase().endsWith(".exe"));
+          if (win) {
+            document.getElementById("win-ver").textContent = win.tag;
+            document.getElementById("win-dl").href = win.asset.browser_download_url;
+            document.getElementById("win-meta").textContent =
+              `${win.asset.name} · ${fmtBytes(win.asset.size)} · ${win.asset.download_count} downloads`;
+          }
+
+          const apk = findAsset(a => a.name.toLowerCase().endsWith(".apk"));
+          if (apk) {
+            document.getElementById("apk-ver").textContent = apk.tag;
+            document.getElementById("apk-dl").href = apk.asset.browser_download_url;
+            document.getElementById("apk-meta").textContent =
+              `${apk.asset.name} · ${fmtBytes(apk.asset.size)} · ${apk.asset.download_count} downloads`;
+          }
+
+          const srv = findAsset(a => a.name.toLowerCase().includes("killa-server"));
+          if (srv) {
+            document.getElementById("srv-ver").textContent = srv.tag;
+            document.getElementById("srv-dl").href = srv.asset.browser_download_url;
+            document.getElementById("srv-meta").textContent =
+              `${srv.asset.name} · ${fmtBytes(srv.asset.size)} · Static x86_64 musl`;
+          }
+
+          listEl.textContent = "";
+          releases.forEach((rel, idx) => {
+            const det = document.createElement("details");
+            if (idx === 0) det.open = true;
+            const sum = document.createElement("summary");
+            const titleSpan = document.createElement("span");
+            titleSpan.textContent = rel.name || rel.tag_name;
+            const dateSpan = document.createElement("span");
+            dateSpan.className = "rel-date";
+            dateSpan.textContent = rel.published_at ? new Date(rel.published_at).toLocaleDateString() : "";
+            sum.appendChild(titleSpan);
+            sum.appendChild(dateSpan);
+
+            const body = document.createElement("div");
+            body.className = "rel-body";
+            body.textContent = (rel.body || "Release binaries attached on GitHub.").trim();
+
+            det.appendChild(sum);
+            det.appendChild(body);
+            listEl.appendChild(det);
+          });
+        } catch (err) {
+          document.getElementById("latest-ver-pill").textContent = "Latest Release Ready";
+          statusEl.textContent = "Direct download links above always point to the newest GitHub Release.";
+        }
+      }
+
+      loadReleases();
+    })();
+  </script>
+</body>
+</html>

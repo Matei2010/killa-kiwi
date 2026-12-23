@@ -35,6 +35,8 @@ pub struct ServerConfigOpts {
     pub update_repo: String,
     /// Require verified email + password accounts (true on VPS; false on 1-click local test server).
     pub require_auth: bool,
+    /// Allow already-logged-in Killa Kiwi users to join with their same identity via invite link.
+    pub allow_federated: bool,
 }
 
 pub struct RunningServer {
@@ -84,6 +86,7 @@ pub async fn start_server(opts: ServerConfigOpts) -> Result<RunningServer> {
         quota_bytes,
         opts.update_repo,
         opts.require_auth,
+        opts.allow_federated,
         smtp,
         db,
     );

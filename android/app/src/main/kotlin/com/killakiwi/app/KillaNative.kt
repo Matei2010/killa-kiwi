@@ -28,6 +28,7 @@ object KillaNative {
     external fun nativeAuthResumeSession(invite: String, sessionToken: String): Boolean
     external fun nativeAuthRequestReset(invite: String, email: String): Boolean
     external fun nativeAuthConfirmReset(invite: String, email: String, code: String, newPassword: String): Boolean
+    external fun nativeAuthFederated(invite: String, email: String, username: String): Boolean
     external fun nativeSignOut(sessionToken: String)
     external fun nativeDisconnect()
     external fun nativeSendMessage(channelId: Long, content: String, encrypted: Boolean)

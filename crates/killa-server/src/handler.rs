@@ -424,6 +424,56 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
                 state.db.delete_session(&session_token);
                 return;
             }
+            ClientMsg::AuthFederated {
+                invite_token,
+                email,
+                username,
+                accent_color,
+                pubkey,
+                hw_caps,
+            } => {
+                if invite_token.trim() != state.invite_token {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ServerMsg::AuthError {
+                            message: "Invalid invite link / server token.".into(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                if !state.allow_federated && state.require_auth {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &ServerMsg::AuthError {
+                            message: "This server requires direct Email + Password sign-in.".into(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let norm_email = auth::normalize_email(&email)
+                    .unwrap_or_else(|_| format!("{}@federated.killa", username.trim().to_ascii_lowercase()));
+                let norm_user = auth::normalize_username(&username).unwrap_or_else(|_| "KillaUser".into());
+                match state.db.upsert_federated_account(&norm_email, &norm_user, accent_color) {
+                    Ok(acc) => {
+                        let session_token = auth::generate_session_token();
+                        let _ = state.db.create_session(acc.id, &session_token);
+                        break AuthedJoin {
+                            account_id: Some(acc.id),
+                            display_name: acc.username.clone(),
+                            pubkey,
+                            hw_caps,
+                            accent_color: acc.accent_color,
+                            auth_success: Some((session_token, acc.email, acc.username)),
+                        };
+                    }
+                    Err(e) => {
+                        let _ = write_json_frame(&mut send, &ServerMsg::AuthError { message: e }).await;
+                        continue;
+                    }
+                }
+            }
             _ => {
                 let _ = write_json_frame(
                     &mut send,
@@ -866,6 +916,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
         | ClientMsg::AuthSession { .. }
         | ClientMsg::AuthRequestReset { .. }
         | ClientMsg::AuthConfirmReset { .. }
+        | ClientMsg::AuthFederated { .. }
         | ClientMsg::AnnounceP2p { .. }
         | ClientMsg::ReportP2pLinks { .. }
         | ClientMsg::RequestPunch { .. } => {}
