@@ -214,6 +214,7 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                             app.selected_output_dev.as_deref(),
                             app.audio_sender.clone(),
                         );
+                        app.save_prefs();
                     }
                     for d in app.media.input_devices.clone() {
                         if ui
@@ -226,6 +227,7 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                                 app.selected_output_dev.as_deref(),
                                 app.audio_sender.clone(),
                             );
+                            app.save_prefs();
                         }
                     }
                 });
@@ -256,6 +258,7 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                             None,
                             app.audio_sender.clone(),
                         );
+                        app.save_prefs();
                     }
                     for d in app.media.output_devices.clone() {
                         if ui
@@ -268,6 +271,7 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                                 Some(&d),
                                 app.audio_sender.clone(),
                             );
+                            app.save_prefs();
                         }
                     }
                 });
@@ -407,13 +411,17 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     });
 
     if changed {
+        app.audio_sender.clamp();
         app.media.update_audio_sender(app.audio_sender.clone());
         app.push_voice_state();
+        app.save_prefs();
     }
 }
 
 fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
+    let mut video_changed = false;
+    let mut replay_source_changed = false;
     ui.label(
         RichText::new("120 FPS Hardware Streaming")
             .size(19.0)
@@ -427,7 +435,7 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     );
     ui.add_space(10.0);
 
-    section_card(ui, "CAPTURE SOURCE", None, &pal, |ui| {
+    section_card(ui, "Capture Source", None, &pal, |ui| {
         ui.horizontal(|ui| {
             segmented_pill_frame(&pal).show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -441,6 +449,8 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                     .clicked()
                     {
                         app.capture_mode_window = false;
+                        video_changed = true;
+                        replay_source_changed = true;
                     }
                     if segmented_button(
                         ui,
@@ -451,6 +461,8 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                     .clicked()
                     {
                         app.capture_mode_window = true;
+                        video_changed = true;
+                        replay_source_changed = true;
                     }
                 });
             });
@@ -478,6 +490,7 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                             .clicked()
                         {
                             app.selected_window_hwnd = Some(w.hwnd);
+                            replay_source_changed = true;
                         }
                     }
                 });
@@ -498,6 +511,8 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                             .clicked()
                         {
                             app.selected_monitor_idx = m.index;
+                            video_changed = true;
+                            replay_source_changed = true;
                         }
                     }
                 });
@@ -505,7 +520,168 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     });
 
     ui.add_space(10.0);
-    section_card(ui, "QUALITY & CODEC", None, &pal, |ui| {
+    let mut replay_toggle_changed = false;
+    let mut replay_len_changed = false;
+    let mut replay_audio_changed = false;
+    let mut save_clip_now = false;
+    let (is_rec, buf_secs, target_secs, rec_backend) = app.media.replay_status();
+    section_card(
+        ui,
+        "Instant Replay Clips",
+        Some("Continuously records a rolling buffer in the background — even when you are not streaming."),
+        &pal,
+        |ui| {
+            replay_toggle_changed |= toggle_row(
+                ui,
+                "Record Replay Clips",
+                Some("Turn off to pause background recording and free GPU/RAM"),
+                &mut app.replay_clips_enabled,
+                &pal,
+            );
+
+            ui.horizontal(|ui| {
+                let status_txt = if !app.replay_clips_enabled {
+                    "Off".to_string()
+                } else if is_rec {
+                    format!(
+                        "Recording · {:.1}s / {}s buffered ({rec_backend})",
+                        buf_secs, target_secs
+                    )
+                } else {
+                    format!("Armed · {}s buffer", app.clip_length_secs)
+                };
+                pill_badge(
+                    ui,
+                    &status_txt,
+                    if app.replay_clips_enabled && is_rec {
+                        pal.accent_soft
+                    } else {
+                        pal.card
+                    },
+                    if app.replay_clips_enabled && is_rec {
+                        pal.accent
+                    } else {
+                        pal.text_dim
+                    },
+                );
+            });
+
+            ui.add_space(4.0);
+            replay_len_changed |= ui
+                .add(
+                    egui::Slider::new(&mut app.clip_length_secs, 5..=180)
+                        .suffix("s")
+                        .text("Clip Length (5s – 180s)"),
+                )
+                .changed();
+
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Length Presets").size(11.5).color(pal.text_dim));
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (secs, lbl) in [
+                            (15u32, "15s"),
+                            (30, "30s"),
+                            (60, "60s"),
+                            (120, "2 min"),
+                            (180, "3 min"),
+                        ] {
+                            if segmented_button(ui, lbl, app.clip_length_secs == secs, &pal)
+                                .clicked()
+                            {
+                                app.clip_length_secs = secs;
+                                replay_len_changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Clip Audio Source").size(12.0).color(pal.text_dim));
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for src in [
+                            ClipAudioSource::Desktop,
+                            ClipAudioSource::Application,
+                            ClipAudioSource::DesktopAndMic,
+                            ClipAudioSource::ApplicationAndMic,
+                        ] {
+                            if segmented_button(
+                                ui,
+                                src.label(),
+                                app.clip_audio_source == src,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                app.clip_audio_source = src;
+                                replay_audio_changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        app.replay_clips_enabled,
+                        egui::Button::new(
+                            RichText::new(format!("Save {}s Clip Now", app.clip_length_secs))
+                                .font(font_semibold(11.5))
+                                .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
+                        )
+                        .fill(pal.accent)
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .clicked()
+                {
+                    save_clip_now = true;
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Hotkey: {}",
+                        app.hotkeys.save_clip.display_label()
+                    ))
+                    .size(11.5)
+                    .color(pal.text_dim),
+                );
+                if ui.small_button("Change Hotkey").clicked() {
+                    app.settings_tab = SettingsTab::Hotkeys;
+                }
+            });
+        },
+    );
+    if replay_toggle_changed {
+        app.save_prefs();
+        app.sync_replay_recorder();
+        app.push_toast(if app.replay_clips_enabled {
+            format!("Background replay enabled ({}s)", app.clip_length_secs)
+        } else {
+            "Replay clips turned off.".into()
+        });
+    } else if replay_len_changed {
+        app.media
+            .set_replay_duration_secs(app.clip_length_secs as u64);
+        app.save_prefs();
+    }
+    if replay_audio_changed {
+        app.save_prefs();
+        if app.replay_clips_enabled {
+            app.sync_replay_recorder();
+        }
+    }
+    if save_clip_now {
+        app.save_replay_clip();
+    }
+
+    ui.add_space(10.0);
+    section_card(ui, "Quality & Codec", None, &pal, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Codec").size(12.0).color(pal.text_dim));
             segmented_pill_frame(&pal).show(ui, |ui| {
@@ -527,6 +703,8 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                         .clicked()
                         {
                             app.video_sender.codec = codec;
+                            video_changed = true;
+                            replay_source_changed = true;
                         }
                     }
                 });
@@ -554,6 +732,8 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                         {
                             app.video_sender.width = w;
                             app.video_sender.height = h;
+                            video_changed = true;
+                            replay_source_changed = true;
                         }
                     }
                 });
@@ -575,16 +755,20 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                         .clicked()
                         {
                             app.video_sender.fps = fps;
+                            video_changed = true;
+                            replay_source_changed = true;
                         }
                     }
                 });
             });
         });
 
-        ui.add(
-            egui::Slider::new(&mut app.video_sender.bitrate_kbps, 2_000..=50_000)
-                .text("Video Bitrate (kbps)"),
-        );
+        video_changed |= ui
+            .add(
+                egui::Slider::new(&mut app.video_sender.bitrate_kbps, 2_000..=50_000)
+                    .text("Video Bitrate (kbps)"),
+            )
+            .changed();
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Upload Presets")
@@ -611,26 +795,27 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
                 .corner_radius(CornerRadius::same(255));
                 if ui.add(btn).clicked() {
                     app.video_sender.bitrate_kbps = br;
+                    video_changed = true;
                 }
             }
         });
 
         ui.add_space(4.0);
-        toggle_row(
+        video_changed |= toggle_row(
             ui,
             "Temporal Layering",
             Some("Lets viewers cap 120→60→30 FPS with zero transcode"),
             &mut app.video_sender.temporal_layers,
             &pal,
         );
-        toggle_row(
+        video_changed |= toggle_row(
             ui,
             "480p Low Simulcast Layer",
             Some("Optional low-bandwidth tier for viewers on slow Wi-Fi"),
             &mut app.video_sender.simulcast_low,
             &pal,
         );
-        toggle_row(
+        video_changed |= toggle_row(
             ui,
             "Per-App Game Audio",
             Some("WASAPI Process Loopback — zero friend voice echo"),
@@ -638,63 +823,21 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
             &pal,
         );
         if app.video_sender.capture_app_audio {
-            ui.add(
-                egui::Slider::new(&mut app.video_sender.app_audio_bitrate_kbps, 64..=510)
-                    .text("Game Audio Opus Bitrate (kbps)"),
-            );
+            video_changed |= ui
+                .add(
+                    egui::Slider::new(&mut app.video_sender.app_audio_bitrate_kbps, 64..=510)
+                        .text("Game Audio Opus Bitrate (kbps)"),
+                )
+                .changed();
         }
     });
-
-    ui.add_space(10.0);
-    section_card(
-        ui,
-        "30-SECOND REPLAY CLIPS AUDIO",
-        Some("Choose whether saved .mkv clips record whole Desktop audio or Captured App audio (+ optional Mic track)"),
-        &pal,
-        |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Clip Audio Source").size(12.0).color(pal.text_dim));
-                segmented_pill_frame(&pal).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for src in [
-                            ClipAudioSource::Desktop,
-                            ClipAudioSource::Application,
-                            ClipAudioSource::DesktopAndMic,
-                            ClipAudioSource::ApplicationAndMic,
-                        ] {
-                            if segmented_button(
-                                ui,
-                                src.label(),
-                                app.clip_audio_source == src,
-                                &pal,
-                            )
-                            .clicked()
-                            {
-                                app.clip_audio_source = src;
-                                app.save_prefs();
-                            }
-                        }
-                    });
-                });
-            });
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Save Clip Hotkey: {}",
-                        app.hotkeys.save_clip.display_label()
-                    ))
-                    .monospace()
-                    .size(11.0)
-                    .color(pal.accent),
-                );
-                if ui.small_button("Customize Hotkeys ->").clicked() {
-                    app.settings_tab = SettingsTab::Hotkeys;
-                }
-            });
-        },
-    );
+    if video_changed {
+        app.video_sender.clamp();
+        app.save_prefs();
+    }
+    if replay_source_changed && app.replay_clips_enabled && !app.is_streaming {
+        app.sync_replay_recorder();
+    }
 
     ui.add_space(12.0);
     let btn = egui::Button::new(
@@ -1695,8 +1838,9 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     }
     ui.add_space(10.0);
 
+    let mut e2ee_changed = false;
     section_card(ui, "End-to-End Encryption", None, &pal, |ui| {
-        toggle_row(
+        e2ee_changed |= toggle_row(
             ui,
             "Encrypt Voice, 120 FPS Video & Chat",
             Some("X25519 + HKDF-SHA256 + ChaCha20-Poly1305 — VPS only sees a 24-byte routing header"),
@@ -1733,6 +1877,10 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                 }
             });
     });
+    if e2ee_changed {
+        app.sync_media_runtime();
+        app.save_prefs();
+    }
 
     ui.add_space(10.0);
     // 8 Built-in + Custom Theme swatch cards
@@ -2045,7 +2193,7 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                             .color(pal.accent),
                     );
                     if ui.button("Download & Restart").clicked() {
-                        app.updater.install_and_restart(rel);
+                        app.install_update_and_restart(rel);
                     }
                 });
             }

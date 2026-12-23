@@ -262,6 +262,7 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
         );
         if hud_resp.on_hover_text("Toggle Telemetry HUD").clicked() {
             app.show_telemetry_hud = !app.show_telemetry_hud;
+            app.save_prefs();
         }
         ui.add_space(4.0);
 
@@ -311,7 +312,7 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
         }
         if upd_resp.on_hover_text(upd_tip).clicked() {
             if let UpdateState::Available(rel) = upd_state {
-                app.updater.install_and_restart(rel);
+                app.install_update_and_restart(rel);
             } else {
                 app.trigger_manual_update_check();
             }
@@ -1224,15 +1225,34 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             UiIcon::Clip,
                             btn_sz,
                             pal.panel,
-                            pal.text,
+                            if app.replay_clips_enabled {
+                                pal.text
+                            } else {
+                                pal.text_dim
+                            },
                             Stroke::new(1.0, pal.border),
                             None,
                         );
-                        if clip_resp
-                            .on_hover_text("Save 30s Replay Clip (Ctrl+Shift+C)")
-                            .clicked()
-                        {
-                            app.save_replay_clip();
+                        if app.replay_clips_enabled {
+                            let dot = Pos2::new(clip_resp.rect.right() - 6.0, clip_resp.rect.top() + 6.0);
+                            ui.painter().circle_filled(dot, 2.8, pal.accent);
+                        }
+                        let clip_tip = if app.replay_clips_enabled {
+                            format!(
+                                "Save {}s Replay Clip ({})",
+                                app.clip_length_secs,
+                                app.hotkeys.save_clip.display_label()
+                            )
+                        } else {
+                            "Replay clips are off — click to open Settings -> Video".to_string()
+                        };
+                        if clip_resp.on_hover_text(clip_tip).clicked() {
+                            if app.replay_clips_enabled {
+                                app.save_replay_clip();
+                            } else {
+                                app.active_tab = AppTab::Settings;
+                                app.settings_tab = crate::ui::settings::SettingsTab::VideoSender;
+                            }
                         }
                     });
                 });

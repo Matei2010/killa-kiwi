@@ -133,10 +133,12 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let hk_lbl = app.hotkeys.save_clip.display_label();
-            let clip_text = if app.hotkeys.save_clip.enabled {
-                format!("Save 30s Clip ({hk_lbl})")
+            let clip_text = if !app.replay_clips_enabled {
+                "Replay Clips Off".to_string()
+            } else if app.hotkeys.save_clip.enabled {
+                format!("Save {}s Clip ({hk_lbl})", app.clip_length_secs)
             } else {
-                "Save 30s Clip".to_string()
+                format!("Save {}s Clip", app.clip_length_secs)
             };
             let clip_btn = egui::Button::new(
                 RichText::new(clip_text)

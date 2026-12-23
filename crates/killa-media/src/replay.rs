@@ -19,9 +19,9 @@ pub struct ReplayAudioFrame {
     pub opus_data: Vec<u8>,
 }
 
-/// 30-second bounded ring buffer storing encoded video frames + independent Opus audio tracks
+/// Adjustable rolling ring buffer storing encoded video frames + independent Opus audio tracks
 /// (Track 2 = Desktop / Application stereo audio, Track 3 = optional Microphone audio).
-/// Exports directly to a valid Matroska (`.mkv`) file playable in VLC/MPV & uploadable to chat!
+/// Exports directly to a valid multi-cluster Matroska (`.mkv`) file playable in VLC/MPV & uploadable to chat!
 pub struct ReplayBuffer {
     max_duration_ms: u64,
     width: u32,
@@ -35,7 +35,7 @@ pub struct ReplayBuffer {
 impl ReplayBuffer {
     pub fn new(max_duration_secs: u64) -> Self {
         Self {
-            max_duration_ms: max_duration_secs * 1000,
+            max_duration_ms: max_duration_secs.clamp(5, 300) * 1000,
             width: 1920,
             height: 1080,
             mic_stereo: false,
@@ -43,6 +43,38 @@ impl ReplayBuffer {
             system_audio: VecDeque::new(),
             mic_audio: VecDeque::new(),
         }
+    }
+
+    pub fn set_max_duration_secs(&mut self, secs: u64) {
+        self.max_duration_ms = secs.clamp(5, 300) * 1000;
+        if let Some(last) = self.video.back() {
+            let cutoff = last.timestamp_ms.saturating_sub(self.max_duration_ms);
+            while self.video.len() > 2
+                && self.video.front().is_some_and(|f| f.timestamp_ms < cutoff)
+            {
+                self.video.pop_front();
+            }
+        }
+        if let Some(last) = self.system_audio.back() {
+            let cutoff = last.timestamp_ms.saturating_sub(self.max_duration_ms);
+            while self.system_audio.len() > 2
+                && self.system_audio.front().is_some_and(|f| f.timestamp_ms < cutoff)
+            {
+                self.system_audio.pop_front();
+            }
+        }
+        if let Some(last) = self.mic_audio.back() {
+            let cutoff = last.timestamp_ms.saturating_sub(self.max_duration_ms);
+            while self.mic_audio.len() > 2
+                && self.mic_audio.front().is_some_and(|f| f.timestamp_ms < cutoff)
+            {
+                self.mic_audio.pop_front();
+            }
+        }
+    }
+
+    pub fn max_duration_secs(&self) -> u64 {
+        self.max_duration_ms / 1000
     }
 
     pub fn set_dimensions(&mut self, width: u32, height: u32) {
@@ -288,9 +320,11 @@ fn build_mkv_bytes(
     };
     let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
 
-    // Single Cluster containing time-sorted video & audio blocks across all active tracks
+    // Multi-Cluster muxing so clips longer than 32.7s (60s, 120s, 180s+) never overflow i16 relative timestamps!
+    let mut clusters: Vec<u8> = Vec::new();
+    let mut cluster_start_ms: u64 = t0_ms;
     let mut cluster_body = Vec::new();
-    cluster_body.extend(ebml_uint(&[0xE7], 0)); // Timecode 0
+    cluster_body.extend(ebml_uint(&[0xE7], 0)); // First Cluster Timecode = 0
 
     let mut vi = 0usize;
     let mut si = 0usize;
@@ -311,29 +345,35 @@ fn build_mkv_bytes(
         if min_t == u64::MAX {
             break;
         }
+        let is_video_key = tv == min_t && videos[vi].is_keyframe;
+        let elapsed_in_cluster = min_t.saturating_sub(cluster_start_ms);
+        if (elapsed_in_cluster >= 20_000 && is_video_key) || elapsed_in_cluster >= 28_000 {
+            clusters.extend(ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body));
+            cluster_start_ms = min_t;
+            cluster_body.clear();
+            cluster_body.extend(ebml_uint(&[0xE7], cluster_start_ms.saturating_sub(t0_ms)));
+        }
+        let rel = (min_t.saturating_sub(cluster_start_ms)).min(i16::MAX as u64) as i16;
         if tv == min_t {
             let v = videos[vi];
-            let rel = (v.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
             cluster_body.extend(simple_block(1, rel, v.is_keyframe, &v.data));
             vi += 1;
         } else if ts == min_t {
             let a = sys_audios[si];
-            let rel = (a.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
             cluster_body.extend(simple_block(sys_track_num.unwrap(), rel, true, &a.opus_data));
             si += 1;
         } else {
             let a = mic_audios[mi];
-            let rel = (a.timestamp_ms.saturating_sub(t0_ms)).min(i16::MAX as u64) as i16;
             cluster_body.extend(simple_block(mic_track_num.unwrap(), rel, true, &a.opus_data));
             mi += 1;
         }
     }
-    let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+    clusters.extend(ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body));
 
-    let mut seg_body = Vec::with_capacity(info.len() + tracks.len() + cluster.len());
+    let mut seg_body = Vec::with_capacity(info.len() + tracks.len() + clusters.len());
     seg_body.extend(info);
     seg_body.extend(tracks);
-    seg_body.extend(cluster);
+    seg_body.extend(clusters);
     let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &seg_body);
 
     let mut out = Vec::with_capacity(header.len() + segment.len());
@@ -367,5 +407,57 @@ mod tests {
         // EBML magic
         assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mkv_multi_cluster_long_clip_and_duration_resize() {
+        let mut rb = ReplayBuffer::new(120);
+        rb.set_dimensions(1920, 1080);
+        // Feed 90 seconds of video (1 keyframe every 2s) + system audio + mic audio.
+        for sec in 0u64..90 {
+            let t_ms = 10_000 + sec * 1000;
+            rb.push_video(ReplayVideoFrame {
+                timestamp_ms: t_ms,
+                codec: VideoCodec::Hevc,
+                is_keyframe: sec % 2 == 0,
+                data: vec![0, 0, 0, 1, 0x26, 0x01, (sec & 0xFF) as u8],
+            });
+            rb.push_audio(ReplayAudioFrame {
+                timestamp_ms: t_ms + 5,
+                opus_data: vec![0xFC, 0x11, 0x22],
+            });
+            rb.push_mic_audio(
+                ReplayAudioFrame {
+                    timestamp_ms: t_ms + 10,
+                    opus_data: vec![0xFC, 0x33, 0x44],
+                },
+                true,
+            );
+        }
+        assert!(rb.duration_secs() >= 88.0);
+        let tmp = std::env::temp_dir().join("killa_replay_90s_test.mkv");
+        let n = rb.export_mkv(&tmp).unwrap();
+        let bytes = std::fs::read(&tmp).unwrap();
+        assert_eq!(bytes.len(), n);
+        assert_eq!(&bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+        // Must contain multiple Matroska Cluster element IDs (0x1F 0x43 0xB6 0x75) for a 90s clip!
+        let cluster_count = bytes
+            .windows(4)
+            .filter(|w| *w == [0x1F, 0x43, 0xB6, 0x75])
+            .count();
+        assert!(
+            cluster_count >= 4,
+            "expected >=4 clusters for 90s clip, got {cluster_count}"
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        // Shrinking duration to 15s should prune older frames immediately.
+        rb.set_max_duration_secs(15);
+        assert_eq!(rb.max_duration_secs(), 15);
+        assert!(
+            rb.duration_secs() <= 16.0,
+            "expected pruned buffer <=16s, got {}",
+            rb.duration_secs()
+        );
     }
 }

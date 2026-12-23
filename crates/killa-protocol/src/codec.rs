@@ -215,6 +215,7 @@ fn default_true() -> bool {
 
 /// Sender-side video encoding & capture configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoSenderConfig {
     pub codec: VideoCodec,
     pub width: u32,
@@ -264,6 +265,7 @@ impl VideoSenderConfig {
 
 /// Receiver-side per-stream video preferences (enforced by SFU with zero transcode!).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoReceiverConfig {
     pub max_fps: u32,
     pub prefer_low_layer: bool,
@@ -310,6 +312,7 @@ impl VideoReceiverConfig {
 
 /// Sender-side audio quality & DSP configuration (up to 510 kbps stereo Opus!).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioSenderConfig {
     pub bitrate_kbps: u32,
     pub frame_ms: u32,
@@ -367,6 +370,7 @@ impl AudioSenderConfig {
 
 /// Receiver-side per-participant audio quality, DSP & noise cancellation settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioReceiverConfig {
     pub volume: f32,
     pub muted: bool,
@@ -429,6 +433,7 @@ pub fn compute_temporal_id(frame_idx: u64, source_fps: u32, is_keyframe: bool, e
 
 /// Per-user P2P networking & upload budget configuration for the adaptive 1x relay tree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NetworkConfig {
     /// Comfortable sustained upload cap in kbps (default 10 Mbps for 5–15 Mbps home connections).
     pub upload_budget_kbps: u32,

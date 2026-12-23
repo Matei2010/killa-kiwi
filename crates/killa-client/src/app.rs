@@ -116,56 +116,80 @@ pub enum AuthScreenMode {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct ClientPrefs {
     username: String,
     invite_input: String,
     theme: ThemePreset,
-    #[serde(default)]
     update_repo: String,
-    #[serde(default)]
     ui_custom: UiCustomization,
-    #[serde(default)]
     selected_presence: PresenceStatus,
-    #[serde(default)]
     custom_status: String,
-    #[serde(default = "default_auto_away_minutes")]
     auto_away_minutes: u32,
-    #[serde(default = "default_true")]
     share_game_activity: bool,
-    #[serde(default = "default_true")]
     share_spotify_activity: bool,
-    #[serde(default)]
     custom_game_override: String,
-    #[serde(default = "default_master_output_volume")]
     master_output_volume: f32,
-    #[serde(default)]
     clip_audio_source: ClipAudioSource,
-    #[serde(default)]
+    replay_clips_enabled: bool,
+    clip_length_secs: u32,
     hotkeys: HotkeyConfig,
-    #[serde(default)]
     auth_email: String,
-    #[serde(default)]
     auth_session_token: String,
-    #[serde(default)]
     saved_servers: Vec<SavedServer>,
-    #[serde(default)]
     active_server_id: String,
-    #[serde(default)]
     my_avatar_b64: Option<String>,
-    #[serde(default)]
     my_avatar_cosmetic: AvatarCosmetic,
+    // Full Audio / Video / Capture / Privacy / HUD / Per-Peer receiver persistence:
+    audio_sender: AudioSenderConfig,
+    video_sender: VideoSenderConfig,
+    selected_input_dev: Option<String>,
+    selected_output_dev: Option<String>,
+    capture_mode_window: bool,
+    selected_monitor_idx: usize,
+    e2ee_enabled: bool,
+    show_telemetry_hud: bool,
+    peer_audio_rx_by_name: HashMap<String, AudioReceiverConfig>,
+    peer_video_rx_by_name: HashMap<String, VideoReceiverConfig>,
 }
 
-fn default_master_output_volume() -> f32 {
-    2.0
-}
-
-fn default_auto_away_minutes() -> u32 {
-    5
-}
-
-fn default_true() -> bool {
-    true
+impl Default for ClientPrefs {
+    fn default() -> Self {
+        Self {
+            username: "KillaPlayer".to_string(),
+            invite_input: DEFAULT_VPS_INVITE.to_string(),
+            theme: ThemePreset::KillaKiwiDark,
+            update_repo: DEFAULT_UPDATE_REPO.to_string(),
+            ui_custom: UiCustomization::default(),
+            selected_presence: PresenceStatus::Online,
+            custom_status: String::new(),
+            auto_away_minutes: 5,
+            share_game_activity: true,
+            share_spotify_activity: true,
+            custom_game_override: String::new(),
+            master_output_volume: 2.0,
+            clip_audio_source: ClipAudioSource::default(),
+            replay_clips_enabled: true,
+            clip_length_secs: 30,
+            hotkeys: HotkeyConfig::default(),
+            auth_email: String::new(),
+            auth_session_token: String::new(),
+            saved_servers: Vec::new(),
+            active_server_id: String::new(),
+            my_avatar_b64: None,
+            my_avatar_cosmetic: AvatarCosmetic::None,
+            audio_sender: AudioSenderConfig::default(),
+            video_sender: VideoSenderConfig::default(),
+            selected_input_dev: None,
+            selected_output_dev: None,
+            capture_mode_window: false,
+            selected_monitor_idx: 0,
+            e2ee_enabled: true,
+            show_telemetry_hud: false,
+            peer_audio_rx_by_name: HashMap::new(),
+            peer_video_rx_by_name: HashMap::new(),
+        }
+    }
 }
 
 fn prefs_path() -> PathBuf {
@@ -174,9 +198,72 @@ fn prefs_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("./killa-client-prefs.json"))
 }
 
+fn prefs_backup_path(primary: &std::path::Path) -> PathBuf {
+    primary.with_extension("json.bak")
+}
+
+fn prefs_tmp_path(primary: &std::path::Path) -> PathBuf {
+    primary.with_extension("json.tmp")
+}
+
+fn load_prefs_from_path(primary: &std::path::Path) -> Option<ClientPrefs> {
+    if let Ok(bytes) = std::fs::read(primary) {
+        match serde_json::from_slice::<ClientPrefs>(&bytes) {
+            Ok(p) => return Some(p),
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to parse primary prefs '{}': {e}; trying backup",
+                    primary.display()
+                );
+            }
+        }
+    }
+    let bak = prefs_backup_path(primary);
+    if let Ok(bytes) = std::fs::read(&bak) {
+        match serde_json::from_slice::<ClientPrefs>(&bytes) {
+            Ok(p) => {
+                tracing::info!("Recovered settings from backup '{}'", bak.display());
+                return Some(p);
+            }
+            Err(e) => {
+                tracing::warn!("Failed to parse backup prefs '{}': {e}", bak.display());
+            }
+        }
+    }
+    None
+}
+
+fn write_prefs_atomic(primary: &std::path::Path, prefs: &ClientPrefs) -> std::io::Result<()> {
+    if let Some(parent) = primary.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(prefs)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let tmp = prefs_tmp_path(primary);
+    let bak = prefs_backup_path(primary);
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        let _ = f.sync_all();
+    }
+    if primary.exists() {
+        let _ = std::fs::copy(primary, &bak);
+    }
+    if std::fs::rename(&tmp, primary).is_err() {
+        // On Windows `std::fs::rename` does not overwrite an existing file.
+        let _ = std::fs::remove_file(primary);
+        if let Err(e) = std::fs::rename(&tmp, primary) {
+            let _ = std::fs::write(primary, &json)?;
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 fn load_prefs() -> Option<ClientPrefs> {
-    let bytes = std::fs::read(prefs_path()).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    load_prefs_from_path(&prefs_path())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -276,6 +363,8 @@ pub struct KillaApp {
     pub video_sender: VideoSenderConfig,
     pub audio_rx_cfgs: HashMap<UserId, AudioReceiverConfig>,
     pub video_rx_cfgs: HashMap<UserId, VideoReceiverConfig>,
+    pub peer_audio_rx_by_name: HashMap<String, AudioReceiverConfig>,
+    pub peer_video_rx_by_name: HashMap<String, VideoReceiverConfig>,
     pub selected_peer_for_settings: Option<UserId>,
     pub selected_input_dev: Option<String>,
     pub selected_output_dev: Option<String>,
@@ -289,6 +378,8 @@ pub struct KillaApp {
     pub mic_loopback_test: bool,
     pub master_output_volume: f32,
     pub clip_audio_source: ClipAudioSource,
+    pub replay_clips_enabled: bool,
+    pub clip_length_secs: u32,
 
     // Rendering & telemetry
     pub video_textures: HashMap<UserId, (u64, TextureHandle)>,
@@ -420,6 +511,14 @@ impl KillaApp {
             .as_ref()
             .map(|p| p.clip_audio_source)
             .unwrap_or_default();
+        let replay_clips_enabled = saved
+            .as_ref()
+            .map(|p| p.replay_clips_enabled)
+            .unwrap_or(true);
+        let clip_length_secs = saved
+            .as_ref()
+            .map(|p| p.clip_length_secs.clamp(5, 180))
+            .unwrap_or(30);
         let hotkeys = saved
             .as_ref()
             .map(|p| p.hotkeys.clone())
@@ -470,9 +569,61 @@ impl KillaApp {
         KillaPalette::for_preset_with_custom(theme, &ui_custom)
             .apply_to_egui(&cc.egui_ctx, ui_custom.density);
 
+        let mut audio_sender = saved
+            .as_ref()
+            .map(|p| p.audio_sender.clone())
+            .unwrap_or_default();
+        audio_sender.clamp();
+        let mut video_sender = saved
+            .as_ref()
+            .map(|p| p.video_sender.clone())
+            .unwrap_or_default();
+        video_sender.clamp();
+        let selected_input_dev = saved
+            .as_ref()
+            .and_then(|p| p.selected_input_dev.clone())
+            .filter(|s| !s.trim().is_empty());
+        let selected_output_dev = saved
+            .as_ref()
+            .and_then(|p| p.selected_output_dev.clone())
+            .filter(|s| !s.trim().is_empty());
+        let capture_mode_window = saved
+            .as_ref()
+            .map(|p| p.capture_mode_window)
+            .unwrap_or(false);
+        let e2ee_enabled = saved.as_ref().map(|p| p.e2ee_enabled).unwrap_or(true);
+        let show_telemetry_hud = saved
+            .as_ref()
+            .map(|p| p.show_telemetry_hud)
+            .unwrap_or(false);
+        let peer_audio_rx_by_name = saved
+            .as_ref()
+            .map(|p| p.peer_audio_rx_by_name.clone())
+            .unwrap_or_default();
+        let peer_video_rx_by_name = saved
+            .as_ref()
+            .map(|p| p.peer_video_rx_by_name.clone())
+            .unwrap_or_default();
+
         let (dummy_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let media = MediaBridge::new(dummy_tx);
+        let mut media = MediaBridge::new(dummy_tx);
         media.set_master_volume(master_output_volume);
+        media.set_replay_duration_secs(clip_length_secs as u64);
+        media.update_audio_sender(audio_sender.clone());
+        let effective_in = selected_input_dev
+            .as_deref()
+            .filter(|d| media.input_devices.iter().any(|avail| avail == d));
+        let effective_out = selected_output_dev
+            .as_deref()
+            .filter(|d| media.output_devices.iter().any(|avail| avail == d));
+        if effective_in.is_some() || effective_out.is_some() {
+            media.restart_audio(effective_in, effective_out, audio_sender.clone());
+        }
+        let selected_monitor_idx = saved
+            .as_ref()
+            .map(|p| p.selected_monitor_idx)
+            .unwrap_or(0)
+            .min(media.monitors.len().saturating_sub(1));
 
         // Register customizable global hotkeys safely (non-fatal if another app already owns one).
         let hotkey_registry = HotkeyRegistry::new(&hotkeys);
@@ -537,7 +688,7 @@ impl KillaApp {
             crop_modal: None,
             identity_keys: IdentityKeyPair::generate(),
             room_cipher: None,
-            e2ee_enabled: true,
+            e2ee_enabled,
             my_user_id: None,
             my_accent,
             my_avatar_b64,
@@ -557,15 +708,17 @@ impl KillaApp {
             new_channel_name: String::new(),
             new_channel_kind: ChannelKind::Text,
             media,
-            audio_sender: AudioSenderConfig::default(),
-            video_sender: VideoSenderConfig::default(),
+            audio_sender,
+            video_sender,
             audio_rx_cfgs: HashMap::new(),
             video_rx_cfgs: HashMap::new(),
+            peer_audio_rx_by_name,
+            peer_video_rx_by_name,
             selected_peer_for_settings: None,
-            selected_input_dev: None,
-            selected_output_dev: None,
-            capture_mode_window: false,
-            selected_monitor_idx: 0,
+            selected_input_dev,
+            selected_output_dev,
+            capture_mode_window,
+            selected_monitor_idx,
             selected_window_hwnd: default_win,
             muted: false,
             deafened: false,
@@ -574,10 +727,12 @@ impl KillaApp {
             mic_loopback_test: false,
             master_output_volume,
             clip_audio_source,
+            replay_clips_enabled,
+            clip_length_secs,
             video_textures: HashMap::new(),
             focused_stream: None,
             pip_streams: Vec::new(),
-            show_telemetry_hud: false,
+            show_telemetry_hud,
             rtt_ms: 0.0,
             server_stats: ServerStats::default(),
             fps_history: VecDeque::with_capacity(60),
@@ -622,6 +777,10 @@ impl KillaApp {
                 Some("chat") => AppTab::Chat,
                 Some("soundboard") | Some("sfx") => AppTab::Soundboard,
                 Some("settings") => AppTab::Settings,
+                Some("video") => {
+                    app.settings_tab = SettingsTab::VideoSender;
+                    AppTab::Settings
+                }
                 Some("profile") => {
                     app.settings_tab = SettingsTab::SecurityAndTheme;
                     AppTab::Settings
@@ -814,6 +973,10 @@ impl KillaApp {
         } else if should_auto_connect {
             app.connect_from_input();
         }
+        // Start continuous background replay buffer automatically if enabled (normal interactive launch).
+        if app.persist_prefs && app.replay_clips_enabled {
+            app.sync_replay_recorder();
+        }
         app
     }
 
@@ -836,9 +999,6 @@ impl KillaApp {
             return;
         }
         let path = prefs_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let prefs = ClientPrefs {
             username: self.username.clone(),
             invite_input: self.invite_input.clone(),
@@ -853,6 +1013,8 @@ impl KillaApp {
             custom_game_override: self.custom_game_override.clone(),
             master_output_volume: self.master_output_volume,
             clip_audio_source: self.clip_audio_source,
+            replay_clips_enabled: self.replay_clips_enabled,
+            clip_length_secs: self.clip_length_secs,
             hotkeys: self.hotkeys.clone(),
             auth_email: self.auth_email.clone(),
             auth_session_token: self.auth_session_token.clone(),
@@ -860,10 +1022,25 @@ impl KillaApp {
             active_server_id: self.active_server_id.clone(),
             my_avatar_b64: self.my_avatar_b64.clone(),
             my_avatar_cosmetic: self.my_avatar_cosmetic,
+            audio_sender: self.audio_sender.clone(),
+            video_sender: self.video_sender.clone(),
+            selected_input_dev: self.selected_input_dev.clone(),
+            selected_output_dev: self.selected_output_dev.clone(),
+            capture_mode_window: self.capture_mode_window,
+            selected_monitor_idx: self.selected_monitor_idx,
+            e2ee_enabled: self.e2ee_enabled,
+            show_telemetry_hud: self.show_telemetry_hud,
+            peer_audio_rx_by_name: self.peer_audio_rx_by_name.clone(),
+            peer_video_rx_by_name: self.peer_video_rx_by_name.clone(),
         };
-        if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
-            let _ = std::fs::write(path, json);
+        if let Err(e) = write_prefs_atomic(&path, &prefs) {
+            tracing::warn!("Failed to save prefs to '{}': {e}", path.display());
         }
+    }
+
+    pub fn install_update_and_restart(&mut self, rel: crate::updater::ReleaseInfo) {
+        self.save_prefs();
+        self.updater.install_and_restart(rel);
     }
 
     pub fn palette(&self) -> KillaPalette {
@@ -1267,6 +1444,9 @@ impl KillaApp {
         // Cleanly tear down current room connection without killing any hosted servers or user identity!
         self.media.stop_streaming();
         self.is_streaming = false;
+        if self.replay_clips_enabled {
+            self.sync_replay_recorder();
+        }
         if let Some(net) = self.net.take() {
             let _ = net.cmd_tx.send(NetCommand::Disconnect);
         }
@@ -1488,6 +1668,9 @@ impl KillaApp {
     pub fn disconnect(&mut self) {
         self.media.stop_streaming();
         self.is_streaming = false;
+        if self.replay_clips_enabled {
+            self.sync_replay_recorder();
+        }
         if let Some(net) = self.net.take() {
             let _ = net.cmd_tx.send(NetCommand::Disconnect);
         }
@@ -1549,12 +1732,51 @@ impl KillaApp {
         }
     }
 
+    pub fn active_capture_source(&self) -> CaptureSource {
+        if self.capture_mode_window {
+            if let Some(hwnd) = self.selected_window_hwnd {
+                let title = self
+                    .media
+                    .windows
+                    .iter()
+                    .find(|w| w.hwnd == hwnd)
+                    .map(|w| w.title.clone())
+                    .unwrap_or_default();
+                return CaptureSource::Window { hwnd, title };
+            }
+        }
+        CaptureSource::Monitor(self.selected_monitor_idx)
+    }
+
+    /// Start, reconfigure, or stop the standalone background replay recorder according to user settings.
+    pub fn sync_replay_recorder(&mut self) {
+        self.media
+            .set_replay_duration_secs(self.clip_length_secs as u64);
+        if !self.replay_clips_enabled {
+            self.media.set_replay_enabled(false);
+            return;
+        }
+        let source = self.active_capture_source();
+        if let Err(e) = self.media.start_background_replay(
+            source,
+            &self.video_sender,
+            self.clip_audio_source,
+            self.clip_length_secs as u64,
+        ) {
+            tracing::warn!("Background replay start failed: {e}");
+        }
+    }
+
     pub fn toggle_streaming(&mut self) {
         if self.is_streaming {
             self.media.stop_streaming();
             self.is_streaming = false;
             if let Some(net) = &self.net {
                 net.send_ctrl(ClientMsg::StopStream);
+            }
+            // Resume background replay buffer automatically if Instant Replay Clips are enabled!
+            if self.replay_clips_enabled {
+                self.sync_replay_recorder();
             }
             self.push_toast("Stream stopped.");
             return;
@@ -1567,22 +1789,13 @@ impl KillaApp {
                 return;
             }
         }
-        let source = if self.capture_mode_window {
-            if let Some(hwnd) = self.selected_window_hwnd {
-                let title = self
-                    .media
-                    .windows
-                    .iter()
-                    .find(|w| w.hwnd == hwnd)
-                    .map(|w| w.title.clone())
-                    .unwrap_or_default();
-                CaptureSource::Window { hwnd, title }
-            } else {
-                CaptureSource::Monitor(self.selected_monitor_idx)
-            }
-        } else {
-            CaptureSource::Monitor(self.selected_monitor_idx)
-        };
+        let source = self.active_capture_source();
+        self.media
+            .set_replay_duration_secs(self.clip_length_secs as u64);
+        self.media
+            .runtime
+            .replay_enabled
+            .store(self.replay_clips_enabled, Ordering::Relaxed);
         let my_id = self.my_user_id.unwrap_or(1);
         let cipher = if self.e2ee_enabled {
             self.room_cipher.clone()
@@ -1613,9 +1826,52 @@ impl KillaApp {
         }
     }
 
-    pub fn update_audio_rx(&mut self, target_id: UserId, cfg: AudioReceiverConfig) {
+    fn hydrate_peer_rx_prefs(&mut self, user_id: UserId, username: &str) {
+        if Some(user_id) == self.my_user_id {
+            return;
+        }
+        let key = username.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        let mut applied = false;
+        if let Some(mut acfg) = self.peer_audio_rx_by_name.get(&key).cloned() {
+            acfg.clamp();
+            self.audio_rx_cfgs.insert(user_id, acfg.clone());
+            self.media.update_peer_audio_rx(user_id, acfg);
+            applied = true;
+        }
+        if let Some(mut vcfg) = self.peer_video_rx_by_name.get(&key).cloned() {
+            vcfg.clamp();
+            self.video_rx_cfgs.insert(user_id, vcfg.clone());
+            self.media.update_peer_video_rx(user_id, vcfg);
+            applied = true;
+        }
+        if applied {
+            if let Some(net) = &self.net {
+                net.send_ctrl(ClientMsg::UpdateSubscription {
+                    target_user_id: user_id,
+                    video: self.video_rx_cfgs.get(&user_id).cloned().unwrap_or_default(),
+                    audio: self.audio_rx_cfgs.get(&user_id).cloned().unwrap_or_default(),
+                });
+            }
+        }
+    }
+
+    pub fn update_audio_rx(&mut self, target_id: UserId, mut cfg: AudioReceiverConfig) {
+        cfg.clamp();
         self.audio_rx_cfgs.insert(target_id, cfg.clone());
         self.media.update_peer_audio_rx(target_id, cfg.clone());
+        if let Some(name) = self
+            .users
+            .iter()
+            .find(|u| u.id == target_id)
+            .map(|u| u.name.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+        {
+            self.peer_audio_rx_by_name.insert(name, cfg.clone());
+            self.save_prefs();
+        }
         if let Some(net) = &self.net {
             let vcfg = self.video_rx_cfgs.get(&target_id).cloned().unwrap_or_default();
             net.send_ctrl(ClientMsg::UpdateSubscription {
@@ -1626,9 +1882,22 @@ impl KillaApp {
         }
     }
 
-    pub fn update_video_rx(&mut self, target_id: UserId, cfg: VideoReceiverConfig) {
+    fn apply_video_rx(&mut self, target_id: UserId, mut cfg: VideoReceiverConfig, persist: bool) {
+        cfg.clamp();
         self.video_rx_cfgs.insert(target_id, cfg.clone());
         self.media.update_peer_video_rx(target_id, cfg.clone());
+        if persist {
+            if let Some(name) = self
+                .users
+                .iter()
+                .find(|u| u.id == target_id)
+                .map(|u| u.name.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                self.peer_video_rx_by_name.insert(name, cfg.clone());
+                self.save_prefs();
+            }
+        }
         if let Some(net) = &self.net {
             let acfg = self.audio_rx_cfgs.get(&target_id).cloned().unwrap_or_default();
             net.send_ctrl(ClientMsg::UpdateSubscription {
@@ -1637,6 +1906,10 @@ impl KillaApp {
                 audio: acfg,
             });
         }
+    }
+
+    pub fn update_video_rx(&mut self, target_id: UserId, cfg: VideoReceiverConfig) {
+        self.apply_video_rx(target_id, cfg, true);
     }
 
     /// Smart bandwidth saver: unfocused grid tiles ask for the 30fps low layer; focused tile gets 120fps Source!
@@ -1662,16 +1935,21 @@ impl KillaApp {
                 vcfg.prefer_low_layer = false;
                 vcfg.max_fps = 120;
             }
-            self.update_video_rx(uid, vcfg);
+            self.apply_video_rx(uid, vcfg, false);
         }
     }
 
     pub fn save_replay_clip(&mut self) {
+        if !self.replay_clips_enabled {
+            self.push_toast("Replay clips are turned off — enable them in Settings -> Video.");
+            return;
+        }
         match self.media.save_replay_clip() {
             Ok((path, bytes)) => {
                 let mb = bytes as f64 / (1024.0 * 1024.0);
                 self.push_toast(format!(
-                    "Saved clip ({mb:.2} MB) -> {}",
+                    "Saved {}s clip ({mb:.2} MB) -> {}",
+                    self.clip_length_secs,
                     path.file_name().and_then(|s| s.to_str()).unwrap_or("clip.mkv")
                 ));
             }
@@ -1990,6 +2268,12 @@ impl KillaApp {
                 self.offline_members = offline_members;
                 self.soundboard_clips = soundboard;
                 self.server_stats = stats;
+                // Re-apply saved per-participant receiver audio/video prefs!
+                let peer_list: Vec<(UserId, String)> =
+                    self.users.iter().map(|u| (u.id, u.name.clone())).collect();
+                for (pid, pname) in peer_list {
+                    self.hydrate_peer_rx_prefs(pid, &pname);
+                }
                 // Hydrate or sync avatar & cosmetic between local prefs and server DB!
                 let mut should_push_local_profile = false;
                 if let Some(me) = self.users.iter().find(|u| u.id == user_id).cloned() {
@@ -2083,7 +2367,10 @@ impl KillaApp {
                         }
                     }
                 }
+                let joined_id = u.id;
+                let joined_name = u.name.clone();
                 self.users.push(u);
+                self.hydrate_peer_rx_prefs(joined_id, &joined_name);
             }
             ServerMsg::UserLeft { user_id } => {
                 self.users.retain(|u| u.id != user_id);
@@ -2106,7 +2393,10 @@ impl KillaApp {
                 if let Some(existing) = self.users.iter_mut().find(|x| x.id == u.id) {
                     *existing = u;
                 } else {
-                    self.users.push(u);
+                    let joined_id = u.id;
+                let joined_name = u.name.clone();
+                self.users.push(u);
+                self.hydrate_peer_rx_prefs(joined_id, &joined_name);
                 }
             }
             ServerMsg::History {
@@ -2249,7 +2539,9 @@ impl eframe::App for KillaApp {
                     // Auto-update banner if a newer GitHub Release exists or check failed.
                     let pal = self.palette();
                     let update_repo = self.effective_update_repo();
-                    draw_update_banner(ui, &self.updater, &update_repo, &pal);
+                    if let Some(rel) = draw_update_banner(ui, &self.updater, &update_repo, &pal) {
+                        self.install_update_and_restart(rel);
+                    }
 
                     match self.active_tab {
                         AppTab::Stage => crate::ui::stage::show(self, ui, &ctx),
@@ -2927,5 +3219,107 @@ impl eframe::App for KillaApp {
                 ctx.request_repaint();
             }
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.save_prefs();
+    }
+}
+
+impl Drop for KillaApp {
+    fn drop(&mut self) {
+        self.save_prefs();
+    }
+}
+
+#[cfg(test)]
+mod prefs_tests {
+    use super::*;
+    use killa_protocol::{DenoiseMode, VideoCodec};
+
+    #[test]
+    fn legacy_partial_prefs_json_deserializes_without_resetting() {
+        // Simulate an old v0.8 / v0.10 prefs.json missing new audio/video/replay/peer fields.
+        let legacy = r#"{
+            "username": "Matei",
+            "invite_input": "killa://92.5.113.142:7777/token#pin",
+            "theme": "MidnightCyan",
+            "master_output_volume": 3.5,
+            "auth_email": "matei@example.com",
+            "auth_session_token": "tok_123"
+        }"#;
+        let parsed: ClientPrefs = serde_json::from_str(legacy).expect("legacy prefs must parse");
+        assert_eq!(parsed.username, "Matei");
+        assert_eq!(parsed.theme, ThemePreset::MidnightCyan);
+        assert!((parsed.master_output_volume - 3.5).abs() < 0.001);
+        assert_eq!(parsed.auth_session_token, "tok_123");
+        // New fields smoothly fall back to sensible defaults!
+        assert!(parsed.replay_clips_enabled);
+        assert_eq!(parsed.clip_length_secs, 30);
+        assert!(parsed.e2ee_enabled);
+        assert_eq!(parsed.audio_sender.bitrate_kbps, 128);
+        assert_eq!(parsed.video_sender.fps, 120);
+    }
+
+    #[test]
+    fn full_prefs_atomic_roundtrip_and_backup_recovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "killa_prefs_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("prefs.json");
+
+        let mut prefs = ClientPrefs::default();
+        prefs.username = "KiwiPro".into();
+        prefs.theme = ThemePreset::KillaEnergy;
+        prefs.audio_sender.bitrate_kbps = 384;
+        prefs.audio_sender.denoise = DenoiseMode::KillaUltra;
+        prefs.audio_sender.noise_gate_db = -42.0;
+        prefs.video_sender.codec = VideoCodec::Hevc;
+        prefs.video_sender.width = 2560;
+        prefs.video_sender.height = 1440;
+        prefs.video_sender.fps = 144;
+        prefs.video_sender.bitrate_kbps = 18_000;
+        prefs.selected_input_dev = Some("HyperX QuadCast".into());
+        prefs.selected_output_dev = Some("DT 990 Pro".into());
+        prefs.capture_mode_window = true;
+        prefs.selected_monitor_idx = 1;
+        prefs.e2ee_enabled = false;
+        prefs.show_telemetry_hud = true;
+        prefs.replay_clips_enabled = false;
+        prefs.clip_length_secs = 120;
+        let mut prx = AudioReceiverConfig::default();
+        prx.volume = 2.4;
+        prx.denoise = DenoiseMode::Rnnoise;
+        prefs.peer_audio_rx_by_name.insert("alex".into(), prx.clone());
+
+        write_prefs_atomic(&path, &prefs).expect("first atomic write");
+        // Second write creates .bak too
+        write_prefs_atomic(&path, &prefs).expect("second atomic write");
+
+        let loaded = load_prefs_from_path(&path).expect("load primary");
+        assert_eq!(loaded.username, "KiwiPro");
+        assert_eq!(loaded.audio_sender.bitrate_kbps, 384);
+        assert_eq!(loaded.audio_sender.denoise, DenoiseMode::KillaUltra);
+        assert_eq!(loaded.video_sender.codec, VideoCodec::Hevc);
+        assert_eq!(loaded.video_sender.width, 2560);
+        assert_eq!(loaded.video_sender.fps, 144);
+        assert_eq!(loaded.selected_input_dev.as_deref(), Some("HyperX QuadCast"));
+        assert_eq!(loaded.selected_output_dev.as_deref(), Some("DT 990 Pro"));
+        assert!(loaded.capture_mode_window);
+        assert_eq!(loaded.selected_monitor_idx, 1);
+        assert!(!loaded.e2ee_enabled);
+        assert!(loaded.show_telemetry_hud);
+        assert!(!loaded.replay_clips_enabled);
+        assert_eq!(loaded.clip_length_secs, 120);
+        assert_eq!(loaded.peer_audio_rx_by_name.get("alex"), Some(&prx));
+
+        // Corrupt primary prefs.json -> must recover seamlessly from prefs.json.bak!
+        std::fs::write(&path, b"{truncated_corrupt_json").unwrap();
+        let recovered = load_prefs_from_path(&path).expect("must recover from .bak");
+        assert_eq!(recovered.username, "KiwiPro");
+        assert_eq!(recovered.clip_length_secs, 120);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

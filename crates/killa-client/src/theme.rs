@@ -646,6 +646,7 @@ pub fn draw_kiwi_emblem(p: &Painter, center: Pos2, r: f32, kiwi: Color32) {
     }
 }
 
+#[allow(dead_code)]
 pub fn draw_bolt_emblem(p: &Painter, center: Pos2, r: f32, color: Color32) {
     let pts = vec![
         center + Vec2::new(r * 0.15, -r),
@@ -1850,14 +1851,16 @@ pub fn draw_quota_bar(
 }
 
 /// Sleek modern update banner shown whenever a newer GitHub Release is available,
-/// actively downloading, or fails to check.
+/// actively downloading, or fails to check. Returns `Some(rel)` if the user clicked
+/// "Download & Restart" so the caller can flush settings before restarting.
 pub fn draw_update_banner(
     ui: &mut egui::Ui,
     updater: &crate::updater::UpdaterHandle,
     repo_slug: &str,
     pal: &KillaPalette,
-) {
+) -> Option<crate::updater::ReleaseInfo> {
     use crate::updater::{UpdateState, CURRENT_VERSION};
+    let mut trigger_install: Option<crate::updater::ReleaseInfo> = None;
     match updater.state() {
         UpdateState::Available(rel) => {
             egui::Frame::new()
@@ -1903,7 +1906,7 @@ pub fn draw_update_banner(
                                 )
                                 .clicked()
                             {
-                                updater.install_and_restart(rel);
+                                trigger_install = Some(rel.clone());
                             }
                         });
                     });
@@ -2004,4 +2007,5 @@ pub fn draw_update_banner(
         }
         _ => {}
     }
+    trigger_install
 }

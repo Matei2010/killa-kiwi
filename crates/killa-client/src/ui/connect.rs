@@ -39,7 +39,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(255));
                         if ui.add(btn).clicked() {
-                            app.updater.install_and_restart(rel);
+                            app.install_update_and_restart(rel);
                         }
                     }
                     UpdateState::Checking => {
@@ -144,11 +144,15 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
         });
 
     let update_repo = app.effective_update_repo();
+    let mut banner_install = None;
     egui::Frame::new()
         .inner_margin(Margin::symmetric(24, 0))
         .show(ui, |ui| {
-            draw_update_banner(ui, &app.updater, &update_repo, &pal);
+            banner_install = draw_update_banner(ui, &app.updater, &update_repo, &pal);
         });
+    if let Some(rel) = banner_install {
+        app.install_update_and_restart(rel);
+    }
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])

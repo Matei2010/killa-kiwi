@@ -28,7 +28,7 @@ impl HotkeyAction {
         match self {
             Self::ToggleMute => "Toggle Microphone Mute",
             Self::ToggleDeafen => "Toggle Deafen",
-            Self::SaveClip => "Save 30s Replay Clip",
+            Self::SaveClip => "Save Replay Clip",
             Self::ToggleStream => "Start / Stop Live Stream",
             Self::PushToTalk => "Push-to-Talk (Hold)",
         }
@@ -38,7 +38,7 @@ impl HotkeyAction {
         match self {
             Self::ToggleMute => "Mute or unmute your mic from any game or window",
             Self::ToggleDeafen => "Mute all incoming voice & mic globally",
-            Self::SaveClip => "Export the last 30s (with Desktop/App + Mic audio) to .mkv",
+            Self::SaveClip => "Export the rolling replay buffer (with Desktop/App + Mic audio) to .mkv",
             Self::ToggleStream => "Toggle screen/window streaming globally",
             Self::PushToTalk => "Hold to transmit when Push-to-Talk is enabled in Audio",
         }
