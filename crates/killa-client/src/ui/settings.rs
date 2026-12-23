@@ -17,6 +17,7 @@ pub enum SettingsTab {
     VideoSender,
     Participants,
     Hotkeys,
+    ServerMonitor,
     Hardware,
     SecurityAndTheme,
 }
@@ -34,6 +35,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                     (SettingsTab::VideoSender, "Video"),
                     (SettingsTab::Participants, "Participants"),
                     (SettingsTab::Hotkeys, "Hotkeys"),
+                    (SettingsTab::ServerMonitor, "Server"),
                     (SettingsTab::Hardware, "GPU & Codecs"),
                     (SettingsTab::SecurityAndTheme, "Theme & App"),
                 ] {
@@ -56,6 +58,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 SettingsTab::VideoSender => show_video_sender(app, ui),
                 SettingsTab::Participants => show_participants_receiver(app, ui),
                 SettingsTab::Hotkeys => show_hotkeys(app, ui),
+                SettingsTab::ServerMonitor => show_server_monitor(app, ui),
                 SettingsTab::Hardware => show_hardware(app, ui),
                 SettingsTab::SecurityAndTheme => show_security_theme(app, ui),
             }
@@ -1092,6 +1095,246 @@ fn show_hotkeys(app: &mut KillaApp, ui: &mut egui::Ui) {
             app.reapply_hotkeys();
             app.push_toast("Hotkeys reset to defaults!");
         }
+    });
+}
+
+fn draw_meter_bar(
+    ui: &mut egui::Ui,
+    title: &str,
+    right_text: &str,
+    frac: f32,
+    pal: &KillaPalette,
+) {
+    let frac = frac.clamp(0.0, 1.0);
+    let col = if frac >= 0.85 {
+        pal.crimson
+    } else if frac >= 0.65 {
+        pal.warn
+    } else {
+        pal.accent
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(12.0).strong().color(pal.text));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(right_text).monospace().size(11.5).color(col));
+        });
+    });
+    ui.add_space(3.0);
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 9.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(255), pal.bg);
+    if frac > 0.005 {
+        let mut fill = rect;
+        fill.set_width((rect.width() * frac).max(6.0));
+        p.rect_filled(fill, CornerRadius::same(255), col);
+    }
+}
+
+fn format_kbps_human(kbps: u64) -> String {
+    if kbps >= 1000 {
+        format!("{:.2} Mbps", kbps as f64 / 1000.0)
+    } else {
+        format!("{kbps} kbps")
+    }
+}
+
+fn format_uptime(secs: u64) -> String {
+    let d = secs / 86_400;
+    let h = (secs % 86_400) / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if d > 0 {
+        format!("{d}d {h}h {m}m")
+    } else if h > 0 {
+        format!("{h}h {m}m {s}s")
+    } else {
+        format!("{m}m {s}s")
+    }
+}
+
+fn show_server_monitor(app: &mut KillaApp, ui: &mut egui::Ui) {
+    let pal = app.palette();
+    let st = &app.server_stats;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Live VPS Server Monitor")
+                .size(19.0)
+                .strong()
+                .color(pal.text),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            pill_badge(
+                ui,
+                &format!("Uptime {}", format_uptime(st.uptime_secs)),
+                pal.accent_soft,
+                pal.accent,
+            );
+        });
+    });
+    ui.label(
+        RichText::new("Real-time CPU, RAM, Swap, Disk storage, and Internet bandwidth streamed every 2 seconds from your VPS.")
+            .size(12.0)
+            .color(pal.text_dim),
+    );
+    ui.add_space(10.0);
+
+    // 1. CPU & Memory card
+    section_card(ui, "COMPUTE & MEMORY", None, &pal, |ui| {
+        let cpu_frac = (st.cpu_usage_pct / 100.0).clamp(0.0, 1.0);
+        draw_meter_bar(
+            ui,
+            "CPU Usage",
+            &format!(
+                "{:.1}%  ·  {} cores  ·  load {:.2}",
+                st.cpu_usage_pct,
+                st.cpu_cores.max(1),
+                st.load_avg_1m
+            ),
+            cpu_frac,
+            &pal,
+        );
+        ui.add_space(10.0);
+
+        if st.ram_total_bytes > 0 {
+            let ram_frac = (st.ram_used_bytes as f64 / st.ram_total_bytes as f64) as f32;
+            draw_meter_bar(
+                ui,
+                "RAM Memory",
+                &format!(
+                    "{} / {}  ({:.1}%)",
+                    crate::theme::format_quota_bytes(st.ram_used_bytes),
+                    crate::theme::format_quota_bytes(st.ram_total_bytes),
+                    ram_frac * 100.0
+                ),
+                ram_frac,
+                &pal,
+            );
+        } else {
+            ui.label(
+                RichText::new("Waiting for Linux VPS memory telemetry...")
+                    .size(11.5)
+                    .color(pal.text_dim),
+            );
+        }
+
+        if st.swap_total_bytes > 0 {
+            ui.add_space(10.0);
+            let swap_frac = (st.swap_used_bytes as f64 / st.swap_total_bytes as f64) as f32;
+            draw_meter_bar(
+                ui,
+                "Swap Space",
+                &format!(
+                    "{} / {}  ({:.1}%)",
+                    crate::theme::format_quota_bytes(st.swap_used_bytes),
+                    crate::theme::format_quota_bytes(st.swap_total_bytes),
+                    swap_frac * 100.0
+                ),
+                swap_frac,
+                &pal,
+            );
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 2. Storage card
+    section_card(ui, "STORAGE (ROOT DISK /)", None, &pal, |ui| {
+        if st.disk_total_bytes > 0 {
+            let disk_frac = (st.disk_used_bytes as f64 / st.disk_total_bytes as f64) as f32;
+            let free_b = st.disk_total_bytes.saturating_sub(st.disk_used_bytes);
+            draw_meter_bar(
+                ui,
+                "Disk Used",
+                &format!(
+                    "{} / {}  ({:.1}% · {} free)",
+                    crate::theme::format_quota_bytes(st.disk_used_bytes),
+                    crate::theme::format_quota_bytes(st.disk_total_bytes),
+                    disk_frac * 100.0,
+                    crate::theme::format_quota_bytes(free_b)
+                ),
+                disk_frac,
+                &pal,
+            );
+        } else {
+            ui.label(
+                RichText::new("Disk storage metrics appear automatically on Linux VPS hosts.")
+                    .size(11.5)
+                    .color(pal.text_dim),
+            );
+        }
+    });
+
+    ui.add_space(10.0);
+
+    // 3. Internet & QUIC SFU Bandwidth card
+    section_card(ui, "INTERNET & QUIC SFU TRAFFIC", None, &pal, |ui| {
+        let kv = |ui: &mut egui::Ui, k: &str, v: String, col: Color32| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(k).size(12.0).color(pal.text_dim));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(v).monospace().size(12.0).strong().color(col));
+                });
+            });
+        };
+        kv(
+            ui,
+            "VPS Total Internet (NIC)",
+            format!(
+                "↓ {}   /   ↑ {}",
+                format_kbps_human(st.net_rx_kbps),
+                format_kbps_human(st.net_tx_kbps)
+            ),
+            pal.accent,
+        );
+        ui.add_space(4.0);
+        kv(
+            ui,
+            "Killa SFU Media Relay",
+            format!(
+                "↓ {}   /   ↑ {}",
+                format_kbps_human(st.ingress_kbps),
+                format_kbps_human(st.egress_kbps)
+            ),
+            pal.text,
+        );
+        ui.add_space(4.0);
+        kv(
+            ui,
+            "SFU Packet Forwarding",
+            format!(
+                "{} pps forwarded  ·  {} pps temporal-saved",
+                st.forwarded_packets_per_sec, st.dropped_temporal_packets_per_sec
+            ),
+            pal.text_dim,
+        );
+        ui.add_space(4.0);
+        kv(
+            ui,
+            "Active Clients & Streams",
+            format!(
+                "{} users online  ·  {} live streams  ·  RTT {:.0} ms",
+                st.connected_users, st.active_streams, app.rtt_ms
+            ),
+            pal.text,
+        );
+
+        ui.add_space(10.0);
+        let q_max = st.month_quota_bytes.max(10240 * 1024 * 1024 * 1024);
+        let q_frac = (st.month_egress_bytes as f64 / q_max as f64) as f32;
+        draw_meter_bar(
+            ui,
+            "Monthly Egress Quota",
+            &format!(
+                "{} / {:.0} GB  ({:.2}%)",
+                crate::theme::format_quota_bytes(st.month_egress_bytes),
+                q_max as f64 / (1024.0 * 1024.0 * 1024.0),
+                q_frac * 100.0
+            ),
+            q_frac,
+            &pal,
+        );
     });
 }
 

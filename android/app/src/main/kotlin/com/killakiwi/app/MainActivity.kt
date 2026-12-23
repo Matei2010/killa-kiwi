@@ -400,7 +400,7 @@ private fun ConnectedAppScaffold(
                         .border(1.dp, pal.border, RoundedCornerShape(50))
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Text("v0.6.0", fontSize = 11.sp, color = pal.textDim)
+                    Text("v0.7.0", fontSize = 11.sp, color = pal.textDim)
                 }
             }
         },
@@ -897,11 +897,35 @@ private fun SettingsTab(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("VPS MONTHLY QUOTA", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+            Text("LIVE VPS SERVER MONITOR", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = pal.textDim)
+            val ramUsedMb = snapshot.ramUsedBytes / (1024L * 1024L)
+            val ramTotalMb = snapshot.ramTotalBytes / (1024L * 1024L)
+            val diskUsedGb = snapshot.diskUsedBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
+            val diskTotalGb = snapshot.diskTotalBytes.toDouble() / (1024.0 * 1024.0 * 1024.0)
             Text(
-                String.format(Locale.US, "%.2f GB / %.0f GB", usedGb, quotaGb),
-                fontWeight = FontWeight.Bold,
+                String.format(Locale.US, "CPU: %.1f%% (%dc · load %.2f)", snapshot.cpuUsagePct, snapshot.cpuCores, snapshot.loadAvg1m),
+                fontSize = 12.sp,
                 color = pal.accent,
+                fontWeight = FontWeight.Bold,
+            )
+            if (ramTotalMb > 0) {
+                Text(
+                    String.format(Locale.US, "RAM: %d MB / %d MB (%.0f%%)", ramUsedMb, ramTotalMb, ramUsedMb * 100.0 / ramTotalMb),
+                    fontSize = 12.sp,
+                    color = pal.text,
+                )
+            }
+            if (diskTotalGb > 0.1) {
+                Text(
+                    String.format(Locale.US, "Disk: %.1f GB / %.1f GB", diskUsedGb, diskTotalGb),
+                    fontSize = 12.sp,
+                    color = pal.text,
+                )
+            }
+            Text(
+                String.format(Locale.US, "Internet: ↓%d / ↑%d kbps  ·  Quota: %.2f / %.0f GB", snapshot.netRxKbps, snapshot.netTxKbps, usedGb, quotaGb),
+                fontSize = 11.sp,
+                color = pal.textDim,
             )
             OutlinedButton(
                 onClick = {

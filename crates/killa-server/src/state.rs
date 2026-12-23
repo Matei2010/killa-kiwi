@@ -12,6 +12,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 
 use crate::db::Database;
+use crate::sysmon::HostMonitor;
 
 #[derive(Debug, Clone)]
 pub struct Subscription {
@@ -116,6 +117,7 @@ pub struct ServerState {
     pub offline_members: DashMap<String, OfflineMember>,
     pub next_user_id: AtomicU32,
     pub metrics: ServerMetrics,
+    pub host_mon: Mutex<HostMonitor>,
 }
 
 impl ServerState {
@@ -151,6 +153,7 @@ impl ServerState {
             offline_members: DashMap::new(),
             next_user_id: AtomicU32::new(1),
             metrics,
+            host_mon: Mutex::new(HostMonitor::new()),
         })
     }
 
@@ -289,6 +292,7 @@ impl ServerState {
             .iter()
             .filter(|e| e.value().info.read().streaming.is_some())
             .count() as u32;
+        let host = self.host_mon.lock().sample(secs);
 
         ServerStats {
             connected_users: self.peers.len() as u32,
@@ -306,6 +310,17 @@ impl ServerState {
                 .load(Ordering::Relaxed),
             month_blob_bytes: self.metrics.month_blob_total.load(Ordering::Relaxed),
             month_quota_bytes: self.egress_quota_bytes,
+            cpu_usage_pct: host.cpu_usage_pct,
+            cpu_cores: host.cpu_cores,
+            load_avg_1m: host.load_avg_1m,
+            ram_used_bytes: host.ram_used_bytes,
+            ram_total_bytes: host.ram_total_bytes,
+            swap_used_bytes: host.swap_used_bytes,
+            swap_total_bytes: host.swap_total_bytes,
+            disk_used_bytes: host.disk_used_bytes,
+            disk_total_bytes: host.disk_total_bytes,
+            net_rx_kbps: host.net_rx_kbps,
+            net_tx_kbps: host.net_tx_kbps,
         }
     }
 }

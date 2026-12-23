@@ -559,6 +559,18 @@ impl KillaApp {
             app.server_stats.month_key = "2026-12".into();
             app.server_stats.month_egress_bytes = 79 * 1024 * 1024;
             app.server_stats.month_quota_bytes = 10240 * 1024 * 1024 * 1024;
+            app.server_stats.cpu_usage_pct = 14.2;
+            app.server_stats.cpu_cores = 2;
+            app.server_stats.load_avg_1m = 0.28;
+            app.server_stats.ram_used_bytes = 362 * 1024 * 1024;
+            app.server_stats.ram_total_bytes = 945 * 1024 * 1024;
+            app.server_stats.swap_used_bytes = 0;
+            app.server_stats.swap_total_bytes = 944 * 1024 * 1024;
+            app.server_stats.disk_used_bytes = 11 * 1024 * 1024 * 1024;
+            app.server_stats.disk_total_bytes = 46 * 1024 * 1024 * 1024;
+            app.server_stats.net_rx_kbps = 6420;
+            app.server_stats.net_tx_kbps = 12840;
+            app.server_stats.uptime_secs = 43_215;
         } else if should_auto_connect {
             app.connect_from_input();
         }

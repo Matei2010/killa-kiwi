@@ -2,6 +2,7 @@ pub mod db;
 pub mod handler;
 pub mod sfu;
 pub mod state;
+pub mod sysmon;
 pub mod tls;
 
 use anyhow::Result;

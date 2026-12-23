@@ -105,6 +105,72 @@ pub fn show_overlay(app: &KillaApp, ctx: &egui::Context) {
                 ),
                 q_col,
             );
+            if app.server_stats.ram_total_bytes > 0 {
+                let cpu_col = if app.server_stats.cpu_usage_pct >= 85.0 {
+                    pal.crimson
+                } else if app.server_stats.cpu_usage_pct >= 65.0 {
+                    pal.warn
+                } else {
+                    pal.accent
+                };
+                row(
+                    ui,
+                    "VPS CPU",
+                    format!(
+                        "{:.1}% ({}c · load {:.2})",
+                        app.server_stats.cpu_usage_pct,
+                        app.server_stats.cpu_cores.max(1),
+                        app.server_stats.load_avg_1m
+                    ),
+                    cpu_col,
+                );
+                let ram_pct = (app.server_stats.ram_used_bytes as f64
+                    / app.server_stats.ram_total_bytes as f64)
+                    * 100.0;
+                let ram_col = if ram_pct >= 85.0 {
+                    pal.crimson
+                } else if ram_pct >= 68.0 {
+                    pal.warn
+                } else {
+                    pal.accent
+                };
+                row(
+                    ui,
+                    "VPS RAM",
+                    format!(
+                        "{} / {} ({ram_pct:.0}%)",
+                        crate::theme::format_quota_bytes(app.server_stats.ram_used_bytes),
+                        crate::theme::format_quota_bytes(app.server_stats.ram_total_bytes)
+                    ),
+                    ram_col,
+                );
+            }
+            if app.server_stats.disk_total_bytes > 0 {
+                let disk_pct = (app.server_stats.disk_used_bytes as f64
+                    / app.server_stats.disk_total_bytes as f64)
+                    * 100.0;
+                row(
+                    ui,
+                    "VPS Disk",
+                    format!(
+                        "{} / {} ({disk_pct:.0}%)",
+                        crate::theme::format_quota_bytes(app.server_stats.disk_used_bytes),
+                        crate::theme::format_quota_bytes(app.server_stats.disk_total_bytes)
+                    ),
+                    if disk_pct >= 85.0 { pal.crimson } else { pal.text },
+                );
+            }
+            if app.server_stats.net_rx_kbps > 0 || app.server_stats.net_tx_kbps > 0 {
+                row(
+                    ui,
+                    "VPS Internet",
+                    format!(
+                        "↓{} / ↑{} kbps",
+                        app.server_stats.net_rx_kbps, app.server_stats.net_tx_kbps
+                    ),
+                    pal.text,
+                );
+            }
             row(
                 ui,
                 "TX Video",

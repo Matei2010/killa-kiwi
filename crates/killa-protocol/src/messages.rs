@@ -155,6 +155,35 @@ pub struct ServerStats {
     /// Monthly egress quota limit in bytes (default 200 GiB = GCP Standard Tier free allowance).
     #[serde(default)]
     pub month_quota_bytes: u64,
+    /// Live VPS host CPU utilization percentage (0.0 – 100.0).
+    #[serde(default)]
+    pub cpu_usage_pct: f32,
+    /// Logical CPU core count on the server host.
+    #[serde(default)]
+    pub cpu_cores: u16,
+    /// Linux 1-minute load average.
+    #[serde(default)]
+    pub load_avg_1m: f32,
+    /// Live host RAM used & total in bytes.
+    #[serde(default)]
+    pub ram_used_bytes: u64,
+    #[serde(default)]
+    pub ram_total_bytes: u64,
+    /// Live host Swap used & total in bytes.
+    #[serde(default)]
+    pub swap_used_bytes: u64,
+    #[serde(default)]
+    pub swap_total_bytes: u64,
+    /// Root filesystem (`/`) storage used & total in bytes.
+    #[serde(default)]
+    pub disk_used_bytes: u64,
+    #[serde(default)]
+    pub disk_total_bytes: u64,
+    /// Live total server NIC internet receive / transmit speed in kbps.
+    #[serde(default)]
+    pub net_rx_kbps: u64,
+    #[serde(default)]
+    pub net_tx_kbps: u64,
 }
 
 /// Control messages sent from Client -> Server over a reliable QUIC bidirectional stream.

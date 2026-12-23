@@ -1355,6 +1355,26 @@ pub fn draw_quota_bar(
                 .size(9.5)
                 .color(pal.text_dim),
             );
+            if stats.ram_total_bytes > 0 {
+                ui.add_space(3.0);
+                let ram_pct = (stats.ram_used_bytes as f64 / stats.ram_total_bytes as f64) * 100.0;
+                let cpu_col = if stats.cpu_usage_pct >= 85.0 || ram_pct >= 85.0 {
+                    pal.crimson
+                } else if stats.cpu_usage_pct >= 65.0 || ram_pct >= 68.0 {
+                    pal.warn
+                } else {
+                    pal.accent
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "CPU {:.0}% · RAM {:.0}% · ↑{}k",
+                        stats.cpu_usage_pct, ram_pct, stats.net_tx_kbps
+                    ))
+                    .monospace()
+                    .size(9.5)
+                    .color(cpu_col),
+                );
+            }
         });
 
     let ctrl_bytes = used
