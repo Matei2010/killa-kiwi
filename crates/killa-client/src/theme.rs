@@ -2,7 +2,59 @@ use egui::{
     Align2, Color32, CornerRadius, FontId, Margin, Painter, Pos2, Rect, Sense, Shadow, Stroke,
     StrokeKind, Vec2, Visuals,
 };
-use killa_protocol::ThemePreset;
+use killa_protocol::{PresenceStatus, ThemePreset};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum UiDensity {
+    Compact,
+    #[default]
+    Comfortable,
+    Spacious,
+}
+
+impl UiDensity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact",
+            Self::Comfortable => "Comfortable",
+            Self::Spacious => "Spacious",
+        }
+    }
+}
+
+/// Persisted user UI customization settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiCustomization {
+    pub custom_accent_override: bool,
+    pub custom_accent_rgb: [u8; 3],
+    pub custom_bg_rgb: [u8; 3],
+    pub custom_panel_rgb: [u8; 3],
+    pub custom_crimson_rgb: [u8; 3],
+    pub corner_radius: u8,
+    pub density: UiDensity,
+    pub ambient_glow: bool,
+    pub sidebar_width: f32,
+    pub avatar_rgb: [u8; 3],
+}
+
+impl Default for UiCustomization {
+    fn default() -> Self {
+        Self {
+            custom_accent_override: false,
+            custom_accent_rgb: [163, 230, 0],
+            custom_bg_rgb: [10, 12, 16],
+            custom_panel_rgb: [18, 22, 30],
+            custom_crimson_rgb: [239, 35, 60],
+            corner_radius: 12,
+            density: UiDensity::Comfortable,
+            ambient_glow: true,
+            sidebar_width: 252.0,
+            avatar_rgb: [163, 230, 0],
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct KillaPalette {
@@ -25,80 +77,223 @@ pub struct KillaPalette {
     pub warn_soft: Color32,
     pub shadow_col: Color32,
     pub is_light: bool,
+    pub corner_radius: u8,
+}
+
+fn shift_rgb(rgb: [u8; 3], delta: i16) -> Color32 {
+    Color32::from_rgb(
+        (rgb[0] as i16 + delta).clamp(0, 255) as u8,
+        (rgb[1] as i16 + delta).clamp(0, 255) as u8,
+        (rgb[2] as i16 + delta).clamp(0, 255) as u8,
+    )
 }
 
 impl KillaPalette {
-    pub fn for_preset(preset: ThemePreset) -> Self {
-        match preset {
+    pub fn for_preset_with_custom(preset: ThemePreset, custom: &UiCustomization) -> Self {
+        let mut pal = match preset {
             ThemePreset::KillaKiwiDark => Self {
-                bg: Color32::from_rgb(10, 12, 13),            // #0A0C0D
-                rail: Color32::from_rgb(14, 17, 19),          // #0E1113
-                panel: Color32::from_rgb(18, 22, 25),         // #121619
-                card: Color32::from_rgb(24, 29, 33),          // #181D21
-                card_hover: Color32::from_rgb(33, 40, 46),    // #21282E
-                border: Color32::from_rgb(38, 46, 53),        // #262E35
-                border_strong: Color32::from_rgb(54, 66, 76), // #36424C
-                text: Color32::from_rgb(243, 245, 247),       // #F3F5F7
-                text_dim: Color32::from_rgb(142, 154, 164),   // #8E9AA4
-                crimson: Color32::from_rgb(239, 35, 60),      // #EF233C
+                bg: Color32::from_rgb(10, 12, 13),
+                rail: Color32::from_rgb(14, 17, 19),
+                panel: Color32::from_rgb(18, 22, 25),
+                card: Color32::from_rgb(24, 29, 33),
+                card_hover: Color32::from_rgb(33, 40, 46),
+                border: Color32::from_rgb(38, 46, 53),
+                border_strong: Color32::from_rgb(54, 66, 76),
+                text: Color32::from_rgb(243, 245, 247),
+                text_dim: Color32::from_rgb(142, 154, 164),
+                crimson: Color32::from_rgb(239, 35, 60),
                 crimson_soft: Color32::from_rgba_unmultiplied(239, 35, 60, 36),
-                accent: Color32::from_rgb(163, 230, 0),       // #A3E600
-                accent_dim: Color32::from_rgb(61, 87, 8),     // #3D5708
+                accent: Color32::from_rgb(163, 230, 0),
+                accent_dim: Color32::from_rgb(61, 87, 8),
                 accent_soft: Color32::from_rgba_unmultiplied(163, 230, 0, 32),
-                warn: Color32::from_rgb(255, 183, 3),         // #FFB703
+                warn: Color32::from_rgb(255, 183, 3),
                 warn_soft: Color32::from_rgba_unmultiplied(255, 183, 3, 34),
                 shadow_col: Color32::from_black_alpha(110),
                 is_light: false,
+                corner_radius: custom.corner_radius,
             },
             ThemePreset::KillaDryLight => Self {
-                bg: Color32::from_rgb(245, 246, 244),            // #F5F6F4
-                rail: Color32::from_rgb(232, 234, 230),          // #E8EAE6
-                panel: Color32::from_rgb(239, 241, 237),         // #EFF1ED
-                card: Color32::from_rgb(255, 255, 255),          // #FFFFFF
-                card_hover: Color32::from_rgb(242, 244, 240),    // #F2F4F0
-                border: Color32::from_rgb(220, 224, 218),        // #DCE0DA
-                border_strong: Color32::from_rgb(191, 198, 188), // #BFC6BC
-                text: Color32::from_rgb(20, 24, 22),             // #141816
-                text_dim: Color32::from_rgb(95, 107, 100),       // #5F6B64
-                crimson: Color32::from_rgb(220, 38, 38),         // #DC2626
+                bg: Color32::from_rgb(245, 246, 244),
+                rail: Color32::from_rgb(232, 234, 230),
+                panel: Color32::from_rgb(239, 241, 237),
+                card: Color32::from_rgb(255, 255, 255),
+                card_hover: Color32::from_rgb(242, 244, 240),
+                border: Color32::from_rgb(220, 224, 218),
+                border_strong: Color32::from_rgb(191, 198, 188),
+                text: Color32::from_rgb(20, 24, 22),
+                text_dim: Color32::from_rgb(95, 107, 100),
+                crimson: Color32::from_rgb(220, 38, 38),
                 crimson_soft: Color32::from_rgba_unmultiplied(220, 38, 38, 26),
-                accent: Color32::from_rgb(104, 176, 0),          // #68B000
-                accent_dim: Color32::from_rgb(228, 244, 204),    // #E4F4CC
+                accent: Color32::from_rgb(104, 176, 0),
+                accent_dim: Color32::from_rgb(228, 244, 204),
                 accent_soft: Color32::from_rgba_unmultiplied(111, 184, 0, 28),
-                warn: Color32::from_rgb(217, 119, 6),            // #D97706
+                warn: Color32::from_rgb(217, 119, 6),
                 warn_soft: Color32::from_rgba_unmultiplied(217, 119, 6, 28),
                 shadow_col: Color32::from_black_alpha(26),
                 is_light: true,
+                corner_radius: custom.corner_radius,
             },
             ThemePreset::KillaEnergy => Self {
-                bg: Color32::from_rgb(13, 9, 11),             // #0D090B
-                rail: Color32::from_rgb(18, 12, 15),          // #120C0F
-                panel: Color32::from_rgb(23, 16, 19),         // #171013
-                card: Color32::from_rgb(33, 22, 27),          // #21161B
-                card_hover: Color32::from_rgb(44, 30, 36),    // #2C1E24
-                border: Color32::from_rgb(56, 36, 44),        // #38242C
-                border_strong: Color32::from_rgb(82, 51, 63), // #52333F
-                text: Color32::from_rgb(250, 244, 245),       // #FAF4F5
-                text_dim: Color32::from_rgb(172, 146, 154),   // #AC929A
-                crimson: Color32::from_rgb(244, 43, 61),      // #F42B3D
+                bg: Color32::from_rgb(13, 9, 11),
+                rail: Color32::from_rgb(18, 12, 15),
+                panel: Color32::from_rgb(23, 16, 19),
+                card: Color32::from_rgb(33, 22, 27),
+                card_hover: Color32::from_rgb(44, 30, 36),
+                border: Color32::from_rgb(56, 36, 44),
+                border_strong: Color32::from_rgb(82, 51, 63),
+                text: Color32::from_rgb(250, 244, 245),
+                text_dim: Color32::from_rgb(172, 146, 154),
+                crimson: Color32::from_rgb(244, 43, 61),
                 crimson_soft: Color32::from_rgba_unmultiplied(244, 43, 61, 38),
-                accent: Color32::from_rgb(255, 184, 0),       // #FFB800
-                accent_dim: Color32::from_rgb(89, 62, 6),     // #593E06
+                accent: Color32::from_rgb(255, 184, 0),
+                accent_dim: Color32::from_rgb(89, 62, 6),
                 accent_soft: Color32::from_rgba_unmultiplied(255, 184, 0, 34),
-                warn: Color32::from_rgb(163, 230, 0),         // #A3E600
+                warn: Color32::from_rgb(163, 230, 0),
                 warn_soft: Color32::from_rgba_unmultiplied(163, 230, 0, 32),
                 shadow_col: Color32::from_black_alpha(120),
                 is_light: false,
+                corner_radius: custom.corner_radius,
             },
+            ThemePreset::MidnightCyan => Self {
+                bg: Color32::from_rgb(8, 11, 20),
+                rail: Color32::from_rgb(11, 15, 28),
+                panel: Color32::from_rgb(15, 21, 36),
+                card: Color32::from_rgb(21, 29, 48),
+                card_hover: Color32::from_rgb(29, 40, 66),
+                border: Color32::from_rgb(36, 49, 78),
+                border_strong: Color32::from_rgb(56, 76, 118),
+                text: Color32::from_rgb(238, 244, 255),
+                text_dim: Color32::from_rgb(138, 156, 192),
+                crimson: Color32::from_rgb(244, 63, 94),
+                crimson_soft: Color32::from_rgba_unmultiplied(244, 63, 94, 34),
+                accent: Color32::from_rgb(34, 211, 238),
+                accent_dim: Color32::from_rgb(14, 92, 110),
+                accent_soft: Color32::from_rgba_unmultiplied(34, 211, 238, 32),
+                warn: Color32::from_rgb(251, 191, 36),
+                warn_soft: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
+                shadow_col: Color32::from_black_alpha(125),
+                is_light: false,
+                corner_radius: custom.corner_radius,
+            },
+            ThemePreset::CyberCrimson => Self {
+                bg: Color32::from_rgb(9, 8, 12),
+                rail: Color32::from_rgb(14, 11, 18),
+                panel: Color32::from_rgb(19, 15, 25),
+                card: Color32::from_rgb(27, 20, 34),
+                card_hover: Color32::from_rgb(38, 28, 48),
+                border: Color32::from_rgb(54, 36, 66),
+                border_strong: Color32::from_rgb(84, 52, 100),
+                text: Color32::from_rgb(250, 242, 248),
+                text_dim: Color32::from_rgb(172, 146, 178),
+                crimson: Color32::from_rgb(255, 42, 109),
+                crimson_soft: Color32::from_rgba_unmultiplied(255, 42, 109, 38),
+                accent: Color32::from_rgb(236, 72, 153),
+                accent_dim: Color32::from_rgb(112, 26, 72),
+                accent_soft: Color32::from_rgba_unmultiplied(236, 72, 153, 34),
+                warn: Color32::from_rgb(250, 204, 21),
+                warn_soft: Color32::from_rgba_unmultiplied(250, 204, 21, 32),
+                shadow_col: Color32::from_black_alpha(130),
+                is_light: false,
+                corner_radius: custom.corner_radius,
+            },
+            ThemePreset::NordicFrost => Self {
+                bg: Color32::from_rgb(20, 24, 32),
+                rail: Color32::from_rgb(25, 30, 40),
+                panel: Color32::from_rgb(30, 36, 48),
+                card: Color32::from_rgb(38, 46, 60),
+                card_hover: Color32::from_rgb(47, 57, 74),
+                border: Color32::from_rgb(58, 69, 88),
+                border_strong: Color32::from_rgb(78, 92, 118),
+                text: Color32::from_rgb(236, 239, 244),
+                text_dim: Color32::from_rgb(156, 168, 188),
+                crimson: Color32::from_rgb(191, 97, 106),
+                crimson_soft: Color32::from_rgba_unmultiplied(191, 97, 106, 38),
+                accent: Color32::from_rgb(136, 192, 208),
+                accent_dim: Color32::from_rgb(58, 96, 110),
+                accent_soft: Color32::from_rgba_unmultiplied(136, 192, 208, 34),
+                warn: Color32::from_rgb(235, 203, 139),
+                warn_soft: Color32::from_rgba_unmultiplied(235, 203, 139, 32),
+                shadow_col: Color32::from_black_alpha(100),
+                is_light: false,
+                corner_radius: custom.corner_radius,
+            },
+            ThemePreset::VaporMint => Self {
+                bg: Color32::from_rgb(12, 14, 18),
+                rail: Color32::from_rgb(16, 19, 26),
+                panel: Color32::from_rgb(21, 25, 34),
+                card: Color32::from_rgb(28, 33, 45),
+                card_hover: Color32::from_rgb(37, 44, 60),
+                border: Color32::from_rgb(46, 56, 74),
+                border_strong: Color32::from_rgb(66, 80, 106),
+                text: Color32::from_rgb(240, 250, 246),
+                text_dim: Color32::from_rgb(144, 168, 164),
+                crimson: Color32::from_rgb(251, 113, 133),
+                crimson_soft: Color32::from_rgba_unmultiplied(251, 113, 133, 36),
+                accent: Color32::from_rgb(52, 211, 153),
+                accent_dim: Color32::from_rgb(20, 96, 70),
+                accent_soft: Color32::from_rgba_unmultiplied(52, 211, 153, 34),
+                warn: Color32::from_rgb(192, 132, 252),
+                warn_soft: Color32::from_rgba_unmultiplied(192, 132, 252, 34),
+                shadow_col: Color32::from_black_alpha(115),
+                is_light: false,
+                corner_radius: custom.corner_radius,
+            },
+            ThemePreset::Custom => {
+                let bg_rgb = custom.custom_bg_rgb;
+                let pn_rgb = custom.custom_panel_rgb;
+                let ac = custom.custom_accent_rgb;
+                let cr = custom.custom_crimson_rgb;
+                let luma = (bg_rgb[0] as u32 * 299 + bg_rgb[1] as u32 * 587 + bg_rgb[2] as u32 * 114) / 1000;
+                let is_light = luma > 140;
+                let step = if is_light { -10 } else { 10 };
+                Self {
+                    bg: Color32::from_rgb(bg_rgb[0], bg_rgb[1], bg_rgb[2]),
+                    rail: shift_rgb(bg_rgb, step / 2),
+                    panel: Color32::from_rgb(pn_rgb[0], pn_rgb[1], pn_rgb[2]),
+                    card: shift_rgb(pn_rgb, step),
+                    card_hover: shift_rgb(pn_rgb, step * 2),
+                    border: shift_rgb(pn_rgb, step * 3),
+                    border_strong: shift_rgb(pn_rgb, step * 4),
+                    text: if is_light {
+                        Color32::from_rgb(18, 22, 24)
+                    } else {
+                        Color32::from_rgb(243, 246, 248)
+                    },
+                    text_dim: if is_light {
+                        Color32::from_rgb(92, 102, 108)
+                    } else {
+                        Color32::from_rgb(148, 160, 170)
+                    },
+                    crimson: Color32::from_rgb(cr[0], cr[1], cr[2]),
+                    crimson_soft: Color32::from_rgba_unmultiplied(cr[0], cr[1], cr[2], 36),
+                    accent: Color32::from_rgb(ac[0], ac[1], ac[2]),
+                    accent_dim: Color32::from_rgb(ac[0] / 3, ac[1] / 3, ac[2] / 3),
+                    accent_soft: Color32::from_rgba_unmultiplied(ac[0], ac[1], ac[2], 34),
+                    warn: Color32::from_rgb(255, 183, 3),
+                    warn_soft: Color32::from_rgba_unmultiplied(255, 183, 3, 34),
+                    shadow_col: Color32::from_black_alpha(if is_light { 28 } else { 115 }),
+                    is_light,
+                    corner_radius: custom.corner_radius,
+                }
+            }
+        };
+
+        if custom.custom_accent_override && preset != ThemePreset::Custom {
+            let ac = custom.custom_accent_rgb;
+            pal.accent = Color32::from_rgb(ac[0], ac[1], ac[2]);
+            pal.accent_soft = Color32::from_rgba_unmultiplied(ac[0], ac[1], ac[2], 34);
+            pal.accent_dim = Color32::from_rgb(ac[0] / 3, ac[1] / 3, ac[2] / 3);
         }
+        pal
     }
 
-    pub fn apply_to_egui(&self, ctx: &egui::Context) {
+    pub fn apply_to_egui(&self, ctx: &egui::Context, density: UiDensity) {
         let mut vis = if self.is_light {
             Visuals::light()
         } else {
             Visuals::dark()
         };
+        let cr_ctrl = (self.corner_radius.saturating_sub(3)).clamp(4, 14);
         vis.override_text_color = Some(self.text);
         vis.panel_fill = self.panel;
         vis.window_fill = self.card;
@@ -109,31 +304,31 @@ impl KillaPalette {
         vis.widgets.noninteractive.weak_bg_fill = self.panel;
         vis.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.border);
         vis.widgets.noninteractive.fg_stroke = Stroke::new(1.0, self.text);
-        vis.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+        vis.widgets.noninteractive.corner_radius = CornerRadius::same(cr_ctrl);
 
         vis.widgets.inactive.bg_fill = self.card;
         vis.widgets.inactive.weak_bg_fill = self.card;
         vis.widgets.inactive.bg_stroke = Stroke::new(1.0, self.border);
         vis.widgets.inactive.fg_stroke = Stroke::new(1.0, self.text);
-        vis.widgets.inactive.corner_radius = CornerRadius::same(8);
+        vis.widgets.inactive.corner_radius = CornerRadius::same(cr_ctrl);
 
         vis.widgets.hovered.bg_fill = self.card_hover;
         vis.widgets.hovered.weak_bg_fill = self.card_hover;
         vis.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border_strong);
         vis.widgets.hovered.fg_stroke = Stroke::new(1.0, self.text);
-        vis.widgets.hovered.corner_radius = CornerRadius::same(8);
+        vis.widgets.hovered.corner_radius = CornerRadius::same(cr_ctrl);
 
         vis.widgets.active.bg_fill = self.accent_soft;
         vis.widgets.active.weak_bg_fill = self.accent_soft;
         vis.widgets.active.bg_stroke = Stroke::new(1.2, self.accent);
         vis.widgets.active.fg_stroke = Stroke::new(1.0, self.text);
-        vis.widgets.active.corner_radius = CornerRadius::same(8);
+        vis.widgets.active.corner_radius = CornerRadius::same(cr_ctrl);
 
         vis.selection.bg_fill = self.accent;
         vis.selection.stroke = Stroke::new(1.2, self.accent);
         vis.slider_trailing_fill = true;
 
-        vis.window_corner_radius = CornerRadius::same(14);
+        vis.window_corner_radius = CornerRadius::same(self.corner_radius.clamp(6, 18));
         vis.window_stroke = Stroke::new(1.0, self.border);
         vis.window_shadow = Shadow {
             offset: [0, 8],
@@ -147,17 +342,67 @@ impl KillaPalette {
             spread: 0,
             color: self.shadow_col,
         };
-        vis.menu_corner_radius = CornerRadius::same(10);
+        vis.menu_corner_radius = CornerRadius::same(cr_ctrl);
+
+        let (item_sp, btn_pad, row_h) = match density {
+            UiDensity::Compact => (Vec2::new(6.0, 4.0), Vec2::new(8.0, 4.0), 22.0),
+            UiDensity::Comfortable => (Vec2::new(8.0, 6.0), Vec2::new(10.0, 6.0), 26.0),
+            UiDensity::Spacious => (Vec2::new(10.0, 8.0), Vec2::new(12.0, 8.0), 30.0),
+        };
 
         ctx.all_styles_mut(|style| {
             style.visuals = vis.clone();
-            style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-            style.spacing.button_padding = Vec2::new(10.0, 6.0);
-            style.spacing.interact_size.y = 26.0;
+            style.spacing.item_spacing = item_sp;
+            style.spacing.button_padding = btn_pad;
+            style.spacing.interact_size.y = row_h;
             style.spacing.slider_width = 210.0;
             style.spacing.combo_width = 240.0;
             style.spacing.scroll = egui::style::ScrollStyle::floating();
         });
+    }
+}
+
+pub fn presence_color(status: PresenceStatus) -> Color32 {
+    match status {
+        PresenceStatus::Online => Color32::from_rgb(35, 197, 94),
+        PresenceStatus::Away => Color32::from_rgb(245, 158, 11),
+        PresenceStatus::DoNotDisturb => Color32::from_rgb(239, 35, 60),
+        PresenceStatus::Offline => Color32::from_rgb(112, 124, 136),
+    }
+}
+
+/// Draw a Discord-style presence status dot with background cutout ring.
+pub fn draw_presence_dot(
+    p: &Painter,
+    center: Pos2,
+    r: f32,
+    status: PresenceStatus,
+    cutout_bg: Color32,
+) {
+    p.circle_filled(center, r + 1.8, cutout_bg);
+    let col = presence_color(status);
+    p.circle_filled(center, r, col);
+    match status {
+        PresenceStatus::DoNotDisturb => {
+            p.line_segment(
+                [
+                    Pos2::new(center.x - r * 0.55, center.y),
+                    Pos2::new(center.x + r * 0.55, center.y),
+                ],
+                Stroke::new((r * 0.36).max(1.2), Color32::WHITE),
+            );
+        }
+        PresenceStatus::Offline => {
+            p.circle_filled(center, r * 0.48, cutout_bg);
+        }
+        PresenceStatus::Away => {
+            p.circle_filled(
+                center - Vec2::new(r * 0.28, r * 0.26),
+                r * 0.44,
+                cutout_bg,
+            );
+        }
+        PresenceStatus::Online => {}
     }
 }
 
@@ -253,6 +498,11 @@ pub fn preset_label(p: ThemePreset) -> &'static str {
         ThemePreset::KillaKiwiDark => "Killa Kiwi Dark",
         ThemePreset::KillaDryLight => "Killa Dry Light",
         ThemePreset::KillaEnergy => "Killa Energy",
+        ThemePreset::MidnightCyan => "Midnight Cyan",
+        ThemePreset::CyberCrimson => "Cyber Crimson",
+        ThemePreset::NordicFrost => "Nordic Frost",
+        ThemePreset::VaporMint => "Vapor Mint",
+        ThemePreset::Custom => "Custom Theme",
     }
 }
 
@@ -261,6 +511,11 @@ pub fn preset_short_label(p: ThemePreset) -> &'static str {
         ThemePreset::KillaKiwiDark => "Kiwi Dark",
         ThemePreset::KillaDryLight => "Dry Light",
         ThemePreset::KillaEnergy => "Energy",
+        ThemePreset::MidnightCyan => "Midnight",
+        ThemePreset::CyberCrimson => "Crimson",
+        ThemePreset::NordicFrost => "Nordic",
+        ThemePreset::VaporMint => "Vapor Mint",
+        ThemePreset::Custom => "Custom",
     }
 }
 
@@ -340,13 +595,25 @@ pub fn draw_killa_logo(ui: &mut egui::Ui, pal: &KillaPalette, preset: ThemePrese
     let sub_y = rect.center().y + if compact { 11.0 } else { 19.0 };
     let (badge_txt, sub_txt) = match preset {
         ThemePreset::KillaEnergy => ("ENERGY", "120HZ"),
-        ThemePreset::KillaDryLight => ("DRY", "KIWI"),
-        ThemePreset::KillaKiwiDark => ("DRY", "KIWI"),
+        ThemePreset::MidnightCyan => ("MIDNIGHT", "CYAN"),
+        ThemePreset::CyberCrimson => ("CYBER", "CRIMSON"),
+        ThemePreset::NordicFrost => ("NORDIC", "FROST"),
+        ThemePreset::VaporMint => ("VAPOR", "MINT"),
+        ThemePreset::Custom => ("CUSTOM", "STUDIO"),
+        ThemePreset::KillaDryLight | ThemePreset::KillaKiwiDark => ("DRY", "KIWI"),
     };
-    let badge_w = if compact { 38.0 } else { 52.0 };
+    let badge_font = FontId::proportional(if compact { 8.5 } else { 10.5 });
+    let sub_font = FontId::proportional(if compact { 10.5 } else { 13.0 });
+    let badge_w = ((badge_txt.len() as f32) * if compact { 6.2 } else { 7.6 }
+        + if compact { 12.0 } else { 18.0 })
+    .max(if compact { 36.0 } else { 48.0 });
     let badge_h = if compact { 13.0 } else { 18.0 };
+    let sub_est_w = (sub_txt.len() as f32) * if compact { 6.8 } else { 8.4 };
+    let gap = if compact { 5.0 } else { 8.0 };
+    let total_w = badge_w + gap + sub_est_w;
+    let start_x = rect.center().x - total_w * 0.5;
     let badge_rect = Rect::from_center_size(
-        Pos2::new(rect.center().x - badge_w * 0.56, sub_y),
+        Pos2::new(start_x + badge_w * 0.5, sub_y),
         Vec2::new(badge_w, badge_h),
     );
     p.rect_filled(badge_rect, CornerRadius::same(255), pal.crimson);
@@ -354,14 +621,14 @@ pub fn draw_killa_logo(ui: &mut egui::Ui, pal: &KillaPalette, preset: ThemePrese
         badge_rect.center(),
         Align2::CENTER_CENTER,
         badge_txt,
-        FontId::proportional(if compact { 8.5 } else { 10.5 }),
+        badge_font,
         Color32::WHITE,
     );
     p.text(
-        Pos2::new(rect.center().x + badge_w * 0.44, sub_y),
-        Align2::CENTER_CENTER,
+        Pos2::new(badge_rect.right() + gap, sub_y),
+        Align2::LEFT_CENTER,
         sub_txt,
-        FontId::proportional(if compact { 10.5 } else { 13.0 }),
+        sub_font,
         pal.accent,
     );
 
@@ -412,6 +679,19 @@ pub fn draw_avatar_circle(
     speaking: bool,
     pal: &KillaPalette,
 ) {
+    draw_avatar_with_presence(ui, name, accent, radius, speaking, None, pal.panel, pal);
+}
+
+pub fn draw_avatar_with_presence(
+    ui: &mut egui::Ui,
+    name: &str,
+    accent: [u8; 3],
+    radius: f32,
+    speaking: bool,
+    presence: Option<PresenceStatus>,
+    cutout_bg: Color32,
+    pal: &KillaPalette,
+) {
     let size = Vec2::splat(radius * 2.0 + 6.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
@@ -424,7 +704,11 @@ pub fn draw_avatar_circle(
         );
         p.circle_stroke(center, radius + 1.8, Stroke::new(2.0, pal.accent));
     }
-    let fill = Color32::from_rgb(accent[0], accent[1], accent[2]);
+    let fill = if presence == Some(PresenceStatus::Offline) {
+        Color32::from_rgb(accent[0] / 2, accent[1] / 2, accent[2] / 2)
+    } else {
+        Color32::from_rgb(accent[0], accent[1], accent[2])
+    };
     p.circle_filled(center, radius, fill);
     p.circle_stroke(
         center,
@@ -444,6 +728,11 @@ pub fn draw_avatar_circle(
         FontId::proportional(radius * 0.98),
         Color32::WHITE,
     );
+    if let Some(st) = presence {
+        let dot_r = (radius * 0.34).clamp(3.2, 4.8);
+        let dot_c = center + Vec2::new(radius * 0.72, radius * 0.72);
+        draw_presence_dot(p, dot_c, dot_r, st, cutout_bg);
+    }
 }
 
 pub fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
@@ -561,7 +850,7 @@ pub fn section_card(
     egui::Frame::new()
         .fill(pal.card)
         .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(pal.corner_radius.clamp(6, 18)))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

@@ -23,6 +23,52 @@ pub struct ChannelInfo {
     pub topic: String,
 }
 
+/// User online presence status (Discord-style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum PresenceStatus {
+    #[default]
+    Online,
+    Away,
+    DoNotDisturb,
+    Offline,
+}
+
+impl PresenceStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::Away => "Away",
+            Self::DoNotDisturb => "Do Not Disturb",
+            Self::Offline => "Offline",
+        }
+    }
+}
+
+/// Live Rich Presence activity (current game + Spotify Now Playing).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityInfo {
+    #[serde(default)]
+    pub game_name: Option<String>,
+    #[serde(default)]
+    pub game_details: Option<String>,
+    #[serde(default)]
+    pub game_started_unix_ms: Option<i64>,
+    #[serde(default)]
+    pub spotify_track: Option<String>,
+    #[serde(default)]
+    pub spotify_artist: Option<String>,
+    #[serde(default)]
+    pub spotify_playing: bool,
+}
+
+/// Recently-seen member who is currently disconnected / offline.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineMember {
+    pub name: String,
+    pub accent_color: [u8; 3],
+    pub last_seen_unix_ms: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserInfo {
     pub id: UserId,
@@ -38,6 +84,12 @@ pub struct UserInfo {
     pub accent_color: [u8; 3],
     #[serde(default)]
     pub network: NetworkConfig,
+    #[serde(default)]
+    pub presence: PresenceStatus,
+    #[serde(default)]
+    pub custom_status: String,
+    #[serde(default)]
+    pub activity: ActivityInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -204,6 +256,16 @@ pub enum ClientMsg {
     RequestPunch {
         target_user_id: UserId,
     },
+    /// Update user presence (Online / Away / DoNotDisturb / Offline), custom status, and game/Spotify activity.
+    UpdatePresence {
+        presence: PresenceStatus,
+        custom_status: String,
+        activity: ActivityInfo,
+    },
+    /// Update user display profile accent color live.
+    UpdateProfile {
+        accent_color: [u8; 3],
+    },
 }
 
 /// Control messages sent from Server -> Client.
@@ -220,6 +282,9 @@ pub enum ServerMsg {
         /// Optional GitHub `owner/repo` advertised by the server for client auto-updates.
         #[serde(default)]
         update_repo: String,
+        /// Recently-seen members who are currently offline.
+        #[serde(default)]
+        offline_members: Vec<OfflineMember>,
     },
     Error {
         message: String,
@@ -286,6 +351,8 @@ pub enum ServerMsg {
         video: VideoReceiverConfig,
         audio: AudioReceiverConfig,
     },
+    /// Updated list of offline / disconnected server members.
+    OfflineMembersUpdated(Vec<OfflineMember>),
 }
 
 /// Binary stream header sent on dedicated file upload/download QUIC streams.

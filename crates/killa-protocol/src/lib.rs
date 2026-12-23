@@ -32,13 +32,33 @@ pub type ChannelId = u64;
 /// Unique message identifier.
 pub type MessageId = u64;
 
-/// Built-in color themes inspired by Killa cans.
+/// Built-in & customizable color themes for Killa Kiwi.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemePreset {
     #[default]
     KillaKiwiDark,
     KillaDryLight,
     KillaEnergy,
+    MidnightCyan,
+    CyberCrimson,
+    NordicFrost,
+    VaporMint,
+    Custom,
+}
+
+impl ThemePreset {
+    pub fn all() -> &'static [ThemePreset] {
+        &[
+            ThemePreset::KillaKiwiDark,
+            ThemePreset::KillaDryLight,
+            ThemePreset::KillaEnergy,
+            ThemePreset::MidnightCyan,
+            ThemePreset::CyberCrimson,
+            ThemePreset::NordicFrost,
+            ThemePreset::VaporMint,
+            ThemePreset::Custom,
+        ]
+    }
 }
 
 use serde::{Deserialize, Serialize};

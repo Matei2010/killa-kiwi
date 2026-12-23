@@ -1,11 +1,15 @@
 use egui::{Color32, CornerRadius, Margin, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, Vec2};
-use killa_protocol::{ChannelKind, ClientMsg};
+use killa_protocol::{ActivityInfo, ChannelKind, ClientMsg, PresenceStatus};
 
+use crate::activity::{format_elapsed_since, send_spotify_media_cmd, SpotifyMediaCmd};
 use crate::app::{AppTab, KillaApp};
 use crate::theme::{
-    draw_avatar_circle, draw_kiwi_emblem, draw_quota_bar, icon_button, pill_badge, UiIcon,
+    draw_avatar_with_presence, draw_kiwi_emblem, draw_presence_dot, draw_quota_bar, icon_button,
+    pill_badge, presence_color, UiIcon,
 };
 use crate::updater::UpdateState;
+
+const SPOTIFY_GREEN: Color32 = Color32::from_rgb(29, 185, 84);
 
 /// Modern 60px vertical navigation rail on the far left of the workspace.
 pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
@@ -17,8 +21,7 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
         ui.add_space(10.0);
 
         // Brand emblem button (switches to Stage)
-        let (logo_rect, logo_resp) =
-            ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
+        let (logo_rect, logo_resp) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
         let lp = ui.painter();
         lp.rect_filled(
             logo_rect,
@@ -60,7 +63,7 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
             (AppTab::Stage, UiIcon::Stage, "Live Stage (120 FPS)"),
             (AppTab::Chat, UiIcon::Chat, "Text Chat"),
             (AppTab::Soundboard, UiIcon::Soundboard, "Soundboard SFX"),
-            (AppTab::Settings, UiIcon::Settings, "Settings & Devices"),
+            (AppTab::Settings, UiIcon::Settings, "Settings, Themes & Plugins"),
         ] {
             let active = app.active_tab == tab;
             let fill = if active {
@@ -79,7 +82,6 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
                 Stroke::NONE,
                 active_bar,
             );
-            // Glowing crimson dot when someone is actively streaming
             if tab == AppTab::Stage && anyone_live {
                 let dot_c = Pos2::new(resp.rect.right() - 7.0, resp.rect.top() + 7.0);
                 ui.painter()
@@ -92,7 +94,7 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
             ui.add_space(4.0);
         }
 
-        // Deterministic spacer to pin Telemetry & Update to bottom of rail (no bottom_up quirks).
+        // Deterministic spacer to pin Telemetry & Update to bottom of rail
         let bottom_reserve = 104.0;
         let gap = (ui.available_height() - bottom_reserve).max(8.0);
         ui.add_space(gap);
@@ -171,9 +173,46 @@ pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Modern 244px channel & voice sidebar with elevated user control dock.
+fn format_activity_line(act: &ActivityInfo, custom_status: &str) -> Option<(String, Color32)> {
+    if let Some(game) = &act.game_name {
+        let elapsed = act
+            .game_started_unix_ms
+            .map(|ts| format!(" · {}", format_elapsed_since(ts)))
+            .unwrap_or_default();
+        return Some((
+            format!("🎮 {game}{elapsed}"),
+            Color32::from_rgb(163, 230, 0),
+        ));
+    }
+    if act.spotify_playing {
+        if let Some(track) = &act.spotify_track {
+            let sub = match &act.spotify_artist {
+                Some(a) => format!("🎵 {track} — {a}"),
+                None => format!("🎵 {track}"),
+            };
+            return Some((sub, SPOTIFY_GREEN));
+        }
+    }
+    if !custom_status.trim().is_empty() {
+        return Some((custom_status.trim().to_string(), Color32::from_rgb(154, 166, 178)));
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Modern channel, members, Spotify plugin & presence sidebar.
 pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
+    let show_spotify_card = app.share_spotify_activity && app.local_activity.spotify_running;
 
     egui::Frame::new()
         .fill(pal.panel)
@@ -196,6 +235,11 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 }
             });
             ui.add_space(2.0);
+            let online_count = app
+                .users
+                .iter()
+                .filter(|u| u.presence != PresenceStatus::Offline)
+                .count();
             ui.horizontal(|ui| {
                 let ping_col = if app.rtt_ms < 35.0 {
                     pal.accent
@@ -207,7 +251,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                 ui.painter().circle_filled(dot_r.center(), 3.4, ping_col);
                 ui.label(
-                    RichText::new(format!("{:.0} ms · {} online", app.rtt_ms, app.users.len()))
+                    RichText::new(format!("{:.0} ms · {online_count} online", app.rtt_ms))
                         .size(10.5)
                         .color(pal.text_dim),
                 );
@@ -315,9 +359,9 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
             draw_quota_bar(ui, &app.server_stats, &pal);
             ui.add_space(8.0);
 
-            // 2. Channels scroll area with exact deterministic bottom dock reserve
-            let dock_reserve = 114.0;
-            let scroll_h = (ui.available_height() - dock_reserve).max(90.0);
+            // 2. Channels + Members scroll area with exact deterministic bottom dock reserve
+            let dock_reserve = if show_spotify_card { 184.0 } else { 118.0 };
+            let scroll_h = (ui.available_height() - dock_reserve).max(80.0);
             ScrollArea::vertical()
                 .id_salt("killa_sidebar_channels")
                 .max_height(scroll_h)
@@ -355,7 +399,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             && app.active_tab == AppTab::Chat;
                         let row_w = ui.available_width();
                         let (row_rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::click());
                         let p = ui.painter();
                         let bg = if selected {
                             pal.accent_soft
@@ -368,7 +412,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         if selected {
                             let bar = Rect::from_center_size(
                                 Pos2::new(row_rect.left() + 2.5, row_rect.center().y),
-                                Vec2::new(3.0, 16.0),
+                                Vec2::new(3.0, 15.0),
                             );
                             p.rect_filled(bar, CornerRadius::same(255), pal.accent);
                         }
@@ -383,7 +427,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             Pos2::new(row_rect.left() + 26.0, row_rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             &ch.name,
-                            egui::FontId::proportional(13.0),
+                            egui::FontId::proportional(12.5),
                             if selected { pal.text } else { pal.text_dim },
                         );
                         if resp.clicked() {
@@ -399,8 +443,8 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         }
                     }
 
-                    ui.add_space(12.0);
-                    // Voice channels
+                    ui.add_space(10.0);
+                    // Voice channels (clicking ALWAYS switches to Stage!)
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("VOICE CHANNELS")
@@ -430,7 +474,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                         let in_here = app.my_voice_channel == Some(ch.id);
                         let row_w = ui.available_width();
                         let (row_rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::click());
                         let p = ui.painter();
                         let bg = if in_here {
                             pal.card
@@ -459,14 +503,18 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             Pos2::new(row_rect.left() + 28.0, row_rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             &ch.name,
-                            egui::FontId::proportional(13.0),
+                            egui::FontId::proportional(12.5),
                             if in_here { pal.text } else { pal.text_dim },
                         );
                         if resp.clicked() {
-                            app.join_voice_channel(ch.id);
+                            if in_here {
+                                app.active_tab = AppTab::Stage;
+                            } else {
+                                app.join_voice_channel(ch.id);
+                            }
                         }
 
-                        // Connected voice members with subtle vertical guide line
+                        // Connected voice members with presence dot & activity line
                         let members: Vec<_> = app
                             .users
                             .iter()
@@ -477,8 +525,10 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             ui.add_space(2.0);
                             for u in members {
                                 ui.horizontal(|ui| {
-                                    let (g_rect, _) =
-                                        ui.allocate_exact_size(Vec2::new(14.0, 26.0), Sense::hover());
+                                    let (g_rect, _) = ui.allocate_exact_size(
+                                        Vec2::new(14.0, 26.0),
+                                        Sense::hover(),
+                                    );
                                     ui.painter().line_segment(
                                         [
                                             Pos2::new(g_rect.center().x, g_rect.top()),
@@ -486,28 +536,44 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                         ],
                                         Stroke::new(1.0, pal.border),
                                     );
-                                    draw_avatar_circle(
+                                    draw_avatar_with_presence(
                                         ui,
                                         &u.name,
                                         u.accent_color,
                                         10.5,
                                         u.speaking,
+                                        Some(u.presence),
+                                        pal.panel,
                                         &pal,
                                     );
-                                    let name_resp = ui.selectable_label(
-                                        app.selected_peer_for_settings == Some(u.id),
-                                        RichText::new(&u.name).size(12.0).color(if u.speaking {
-                                            pal.text
-                                        } else {
-                                            pal.text_dim
-                                        }),
-                                    );
-                                    if name_resp.clicked() && u.id != app.my_user_id.unwrap_or(0) {
-                                        app.selected_peer_for_settings = Some(u.id);
-                                        app.active_tab = AppTab::Settings;
-                                        app.settings_tab =
-                                            crate::ui::settings::SettingsTab::Participants;
-                                    }
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        let name_resp = ui.selectable_label(
+                                            app.selected_peer_for_settings == Some(u.id),
+                                            RichText::new(&u.name).size(12.0).color(if u.speaking {
+                                                pal.text
+                                            } else {
+                                                pal.text_dim
+                                            }),
+                                        );
+                                        if name_resp.clicked()
+                                            && u.id != app.my_user_id.unwrap_or(0)
+                                        {
+                                            app.selected_peer_for_settings = Some(u.id);
+                                            app.active_tab = AppTab::Settings;
+                                            app.settings_tab =
+                                                crate::ui::settings::SettingsTab::Participants;
+                                        }
+                                        if let Some((act_txt, act_col)) =
+                                            format_activity_line(&u.activity, &u.custom_status)
+                                        {
+                                            ui.label(
+                                                RichText::new(truncate_chars(&act_txt, 22))
+                                                    .size(9.5)
+                                                    .color(act_col),
+                                            );
+                                        }
+                                    });
                                     if u.muted {
                                         let (mr, _) = ui.allocate_exact_size(
                                             Vec2::splat(13.0),
@@ -539,11 +605,205 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                             ui.add_space(4.0);
                         }
                     }
+
+                    // 2b. Members list grouped by Online / Offline with Rich Presence!
+                    let active_members: Vec<_> = app
+                        .users
+                        .iter()
+                        .filter(|u| u.presence != PresenceStatus::Offline)
+                        .cloned()
+                        .collect();
+                    let invisible_members: Vec<_> = app
+                        .users
+                        .iter()
+                        .filter(|u| u.presence == PresenceStatus::Offline)
+                        .cloned()
+                        .collect();
+
+                    if !active_members.is_empty() {
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!("ONLINE — {}", active_members.len()))
+                                .size(9.5)
+                                .strong()
+                                .color(pal.text_dim),
+                        );
+                        ui.add_space(3.0);
+                        for u in &active_members {
+                            ui.horizontal(|ui| {
+                                draw_avatar_with_presence(
+                                    ui,
+                                    &u.name,
+                                    u.accent_color,
+                                    10.5,
+                                    u.speaking,
+                                    Some(u.presence),
+                                    pal.panel,
+                                    &pal,
+                                );
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    let name_resp = ui.selectable_label(
+                                        app.selected_peer_for_settings == Some(u.id),
+                                        RichText::new(&u.name).size(12.0).color(pal.text),
+                                    );
+                                    if name_resp.clicked() && u.id != app.my_user_id.unwrap_or(0) {
+                                        app.selected_peer_for_settings = Some(u.id);
+                                        app.active_tab = AppTab::Settings;
+                                        app.settings_tab =
+                                            crate::ui::settings::SettingsTab::Participants;
+                                    }
+                                    if let Some((act_txt, act_col)) =
+                                        format_activity_line(&u.activity, &u.custom_status)
+                                    {
+                                        ui.label(
+                                            RichText::new(truncate_chars(&act_txt, 24))
+                                                .size(9.5)
+                                                .color(act_col),
+                                        );
+                                    } else if u.presence != PresenceStatus::Online {
+                                        ui.label(
+                                            RichText::new(u.presence.label())
+                                                .size(9.5)
+                                                .color(presence_color(u.presence)),
+                                        );
+                                    }
+                                });
+                            });
+                            ui.add_space(2.0);
+                        }
+                    }
+
+                    let offline_total = invisible_members.len() + app.offline_members.len();
+                    if offline_total > 0 {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!("OFFLINE — {offline_total}"))
+                                .size(9.5)
+                                .strong()
+                                .color(pal.text_dim),
+                        );
+                        ui.add_space(3.0);
+                        for u in &invisible_members {
+                            ui.horizontal(|ui| {
+                                draw_avatar_with_presence(
+                                    ui,
+                                    &u.name,
+                                    u.accent_color,
+                                    10.0,
+                                    false,
+                                    Some(PresenceStatus::Offline),
+                                    pal.panel,
+                                    &pal,
+                                );
+                                ui.label(RichText::new(&u.name).size(11.5).color(pal.text_dim));
+                            });
+                        }
+                        for om in &app.offline_members {
+                            ui.horizontal(|ui| {
+                                draw_avatar_with_presence(
+                                    ui,
+                                    &om.name,
+                                    om.accent_color,
+                                    10.0,
+                                    false,
+                                    Some(PresenceStatus::Offline),
+                                    pal.panel,
+                                    &pal,
+                                );
+                                ui.label(RichText::new(&om.name).size(11.5).color(pal.text_dim));
+                            });
+                        }
+                    }
                 });
 
-            ui.add_space(8.0);
+            // 3. Mini Spotify Plugin Card (visible whenever Spotify is running!)
+            if show_spotify_card {
+                ui.add_space(6.0);
+                let sp_frame = egui::Frame::new()
+                    .fill(pal.card)
+                    .stroke(Stroke::new(1.0, SPOTIFY_GREEN.gamma_multiply(0.55)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let track = app
+                                    .local_activity
+                                    .spotify_track
+                                    .as_deref()
+                                    .unwrap_or(if app.local_activity.spotify_playing {
+                                        "Playing on Spotify"
+                                    } else {
+                                        "Spotify Paused"
+                                    });
+                                let artist = app
+                                    .local_activity
+                                    .spotify_artist
+                                    .as_deref()
+                                    .unwrap_or("Spotify");
+                                ui.label(
+                                    RichText::new(truncate_chars(&format!("🎵 {track}"), 20))
+                                        .strong()
+                                        .size(11.0)
+                                        .color(pal.text),
+                                );
+                                ui.label(
+                                    RichText::new(truncate_chars(artist, 22))
+                                        .size(9.5)
+                                        .color(SPOTIFY_GREEN),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if ui
+                                        .small_button("⏭")
+                                        .on_hover_text("Next track")
+                                        .clicked()
+                                    {
+                                        send_spotify_media_cmd(SpotifyMediaCmd::Next);
+                                    }
+                                    let pp_lbl = if app.local_activity.spotify_playing {
+                                        "⏸"
+                                    } else {
+                                        "▶"
+                                    };
+                                    if ui
+                                        .small_button(pp_lbl)
+                                        .on_hover_text("Play / Pause Spotify")
+                                        .clicked()
+                                    {
+                                        send_spotify_media_cmd(SpotifyMediaCmd::PlayPause);
+                                    }
+                                    if ui
+                                        .small_button("⏮")
+                                        .on_hover_text("Previous track")
+                                        .clicked()
+                                    {
+                                        send_spotify_media_cmd(SpotifyMediaCmd::Prev);
+                                    }
+                                },
+                            );
+                        });
+                    });
+                let sr = sp_frame.response.rect;
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        Pos2::new(sr.left(), sr.top() + 8.0),
+                        Vec2::new(3.0, (sr.height() - 16.0).max(8.0)),
+                    ),
+                    CornerRadius::same(255),
+                    SPOTIFY_GREEN,
+                );
+            }
 
-            // 3. Elevated bottom user control dock (clean single-row 4-icon strip, ZERO wrapping!)
+            ui.add_space(6.0);
+
+            // 4. Elevated bottom user control dock with interactive Presence Selector!
             egui::Frame::new()
                 .fill(pal.card)
                 .stroke(Stroke::new(1.0, pal.border))
@@ -552,12 +812,14 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        draw_avatar_circle(
+                        draw_avatar_with_presence(
                             ui,
                             &app.username,
                             app.my_accent,
                             13.0,
                             app.am_speaking,
+                            Some(app.effective_presence),
+                            pal.card,
                             &pal,
                         );
                         ui.vertical(|ui| {
@@ -568,19 +830,87 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                     .size(12.5)
                                     .color(pal.text),
                             );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} kbps · {}",
-                                    app.audio_sender.bitrate_kbps,
-                                    app.audio_sender
-                                        .denoise
-                                        .label()
-                                        .split(' ')
-                                        .next()
-                                        .unwrap_or("DSP")
-                                ))
-                                .size(10.0)
-                                .color(pal.accent),
+                            let auto_tag = if app.selected_presence == PresenceStatus::Online
+                                && app.effective_presence == PresenceStatus::Away
+                            {
+                                "Away (Auto)"
+                            } else {
+                                app.effective_presence.label()
+                            };
+                            let status_col = presence_color(app.effective_presence);
+                            ui.menu_button(
+                                RichText::new(format!("● {auto_tag}"))
+                                    .size(10.0)
+                                    .color(status_col),
+                                |ui| {
+                                    ui.set_min_width(185.0);
+                                    ui.label(
+                                        RichText::new("SET STATUS")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(pal.text_dim),
+                                    );
+                                    ui.add_space(2.0);
+                                    for (st, lbl, hint) in [
+                                        (
+                                            PresenceStatus::Online,
+                                            "Online",
+                                            "Auto-switches to Away when idle",
+                                        ),
+                                        (PresenceStatus::Away, "Away", "Stay marked as Away"),
+                                        (
+                                            PresenceStatus::DoNotDisturb,
+                                            "Do Not Disturb",
+                                            "Mutes SFX & notification chimes",
+                                        ),
+                                        (
+                                            PresenceStatus::Offline,
+                                            "Offline",
+                                            "Appear offline to friends",
+                                        ),
+                                    ] {
+                                        let sel = app.selected_presence == st;
+                                        ui.horizontal(|ui| {
+                                            let (dr, _) = ui.allocate_exact_size(
+                                                Vec2::splat(12.0),
+                                                Sense::hover(),
+                                            );
+                                            draw_presence_dot(
+                                                ui.painter(),
+                                                dr.center(),
+                                                4.2,
+                                                st,
+                                                pal.card,
+                                            );
+                                            if ui
+                                                .selectable_label(sel, lbl)
+                                                .on_hover_text(hint)
+                                                .clicked()
+                                            {
+                                                app.set_presence_choice(st);
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Custom status")
+                                            .size(10.0)
+                                            .color(pal.text_dim),
+                                    );
+                                    let cs_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut app.custom_status)
+                                            .desired_width(170.0)
+                                            .hint_text("What are you up to?"),
+                                    );
+                                    if cs_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        app.save_prefs();
+                                        app.push_presence_if_needed(true);
+                                        ui.close();
+                                    }
+                                },
                             );
                         });
                         if app.my_voice_channel.is_some() {

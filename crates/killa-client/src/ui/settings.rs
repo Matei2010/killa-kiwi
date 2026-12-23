@@ -1,10 +1,11 @@
 use egui::{Color32, CornerRadius, Margin, RichText, ScrollArea, Sense, Stroke, Vec2};
 use killa_protocol::{DenoiseMode, ThemePreset, VideoCodec};
 
+use crate::activity::{send_spotify_media_cmd, SpotifyMediaCmd};
 use crate::app::KillaApp;
 use crate::theme::{
     draw_avatar_circle, pill_badge, preset_label, section_card, segmented_button,
-    segmented_pill_frame, toggle_row, KillaPalette,
+    segmented_pill_frame, toggle_row, KillaPalette, UiCustomization, UiDensity,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -30,7 +31,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                     (SettingsTab::VideoSender, "Video"),
                     (SettingsTab::Participants, "Participants"),
                     (SettingsTab::Hardware, "GPU & Codecs"),
-                    (SettingsTab::SecurityAndTheme, "Security & App"),
+                    (SettingsTab::SecurityAndTheme, "Theme & App"),
                 ] {
                     if segmented_button(ui, label, app.settings_tab == tab, &pal).clicked() {
                         app.settings_tab = tab;
@@ -937,23 +938,19 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     });
 
     ui.add_space(10.0);
-    // Theme swatch cards
+    // 8 Built-in + Custom Theme swatch cards
     section_card(
         ui,
-        "APPEARANCE & THEME",
+        "UI STYLES & THEMES",
         Some("Global hotkeys: Ctrl+Shift+M (Mute) · Ctrl+Shift+D (Deafen) · Ctrl+Shift+C (30s Clip)"),
         &pal,
         |ui| {
             ui.horizontal_wrapped(|ui| {
-                for preset in [
-                    ThemePreset::KillaKiwiDark,
-                    ThemePreset::KillaDryLight,
-                    ThemePreset::KillaEnergy,
-                ] {
-                    let swatch = KillaPalette::for_preset(preset);
+                for &preset in ThemePreset::all() {
+                    let swatch = KillaPalette::for_preset_with_custom(preset, &app.ui_custom);
                     let sel = app.theme == preset;
                     let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(178.0, 62.0), Sense::click());
+                        ui.allocate_exact_size(Vec2::new(186.0, 60.0), Sense::click());
                     let p = ui.painter();
                     p.rect_filled(
                         rect,
@@ -969,7 +966,6 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                         ),
                         egui::StrokeKind::Inside,
                     );
-                    // Mini color swatch dots
                     let dots = [swatch.bg, swatch.panel, swatch.accent, swatch.crimson];
                     for (i, col) in dots.iter().enumerate() {
                         let cx = rect.left() + 18.0 + i as f32 * 18.0;
@@ -982,10 +978,10 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
                         );
                     }
                     p.text(
-                        egui::Pos2::new(rect.left() + 12.0, rect.bottom() - 16.0),
+                        egui::Pos2::new(rect.left() + 12.0, rect.bottom() - 15.0),
                         egui::Align2::LEFT_CENTER,
                         preset_label(preset),
-                        egui::FontId::proportional(12.0),
+                        egui::FontId::proportional(11.5),
                         if sel { pal.accent } else { pal.text },
                     );
                     if resp.clicked() {
@@ -995,6 +991,204 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
             });
         },
     );
+
+    ui.add_space(10.0);
+    // Live UI Customization card
+    let mut ui_changed = false;
+    let mut avatar_changed = false;
+    section_card(
+        ui,
+        "CUSTOM UI CUSTOMIZATION",
+        Some("Fine-tune colors, corner roundness, density, sidebar width, and your avatar badge."),
+        &pal,
+        |ui| {
+            ui_changed |= toggle_row(
+                ui,
+                "Override Accent Color",
+                Some("Use your own accent color on top of any theme preset"),
+                &mut app.ui_custom.custom_accent_override,
+                &pal,
+            );
+            ui.horizontal_wrapped(|ui| {
+                if app.ui_custom.custom_accent_override || app.theme == ThemePreset::Custom {
+                    ui.label(RichText::new("Accent:").size(11.5).color(pal.text_dim));
+                    ui_changed |= ui
+                        .color_edit_button_srgb(&mut app.ui_custom.custom_accent_rgb)
+                        .changed();
+                }
+                if app.theme == ThemePreset::Custom {
+                    ui.label(RichText::new("Background:").size(11.5).color(pal.text_dim));
+                    ui_changed |= ui
+                        .color_edit_button_srgb(&mut app.ui_custom.custom_bg_rgb)
+                        .changed();
+                    ui.label(RichText::new("Panel:").size(11.5).color(pal.text_dim));
+                    ui_changed |= ui
+                        .color_edit_button_srgb(&mut app.ui_custom.custom_panel_rgb)
+                        .changed();
+                    ui.label(RichText::new("Danger:").size(11.5).color(pal.text_dim));
+                    ui_changed |= ui
+                        .color_edit_button_srgb(&mut app.ui_custom.custom_crimson_rgb)
+                        .changed();
+                }
+                ui.label(RichText::new("Your Avatar Color:").size(11.5).color(pal.text_dim));
+                avatar_changed |= ui
+                    .color_edit_button_srgb(&mut app.ui_custom.avatar_rgb)
+                    .changed();
+            });
+
+            ui.add_space(4.0);
+            ui_changed |= ui
+                .add(
+                    egui::Slider::new(&mut app.ui_custom.corner_radius, 4..=18)
+                        .text("Corner Radius (px)"),
+                )
+                .changed();
+            ui_changed |= ui
+                .add(
+                    egui::Slider::new(&mut app.ui_custom.sidebar_width, 220.0..=300.0)
+                        .text("Sidebar Width (px)"),
+                )
+                .changed();
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("UI Density").size(12.0).color(pal.text_dim));
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for d in [
+                            UiDensity::Compact,
+                            UiDensity::Comfortable,
+                            UiDensity::Spacious,
+                        ] {
+                            if segmented_button(ui, d.label(), app.ui_custom.density == d, &pal)
+                                .clicked()
+                            {
+                                app.ui_custom.density = d;
+                                ui_changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+
+            ui_changed |= toggle_row(
+                ui,
+                "Ambient Background Glow",
+                Some("Soft radial glow behind the Connect screen"),
+                &mut app.ui_custom.ambient_glow,
+                &pal,
+            );
+
+            if ui.small_button("↻ Reset Customization").clicked() {
+                app.ui_custom = UiCustomization::default();
+                ui_changed = true;
+                avatar_changed = true;
+            }
+        },
+    );
+    if ui_changed {
+        app.apply_appearance(ui.ctx());
+        app.save_prefs();
+    }
+    if avatar_changed {
+        app.push_avatar_color();
+    }
+
+    ui.add_space(10.0);
+    // Presence, Game Rich Presence & Spotify Plugin card
+    let mut act_changed = false;
+    section_card(
+        ui,
+        "PRESENCE, GAME ACTIVITY & SPOTIFY PLUGIN",
+        Some("Read-only Windows game & Spotify detector — anti-cheat safe, zero API key required."),
+        &pal,
+        |ui| {
+            act_changed |= ui
+                .add(
+                    egui::Slider::new(&mut app.auto_away_minutes, 1..=60)
+                        .text("Auto-Away after idle (minutes, when Online)"),
+                )
+                .changed();
+            act_changed |= toggle_row(
+                ui,
+                "Show Current Game Activity (Discord Rich Presence)",
+                Some("Automatically detects running games and shows them to friends"),
+                &mut app.share_game_activity,
+                &pal,
+            );
+            let detected_game = app
+                .local_activity
+                .detected_game
+                .as_deref()
+                .unwrap_or("None detected");
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Detected Game: {detected_game}"))
+                        .size(11.5)
+                        .color(if app.local_activity.detected_game.is_some() {
+                            pal.accent
+                        } else {
+                            pal.text_dim
+                        }),
+                );
+                ui.label(RichText::new("Custom Override:").size(11.0).color(pal.text_dim));
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut app.custom_game_override)
+                            .desired_width(180.0)
+                            .hint_text("Optional game title..."),
+                    )
+                    .changed()
+                {
+                    act_changed = true;
+                }
+            });
+
+            ui.add_space(6.0);
+            act_changed |= toggle_row(
+                ui,
+                "Spotify Plugin (Now Playing + Sidebar Mini-Player)",
+                Some("Shows your live Spotify track to friends and adds Prev/Play/Next controls"),
+                &mut app.share_spotify_activity,
+                &pal,
+            );
+            ui.horizontal(|ui| {
+                let sp_txt = if app.local_activity.spotify_playing {
+                    format!(
+                        "Spotify: {} — {}",
+                        app.local_activity.spotify_track.as_deref().unwrap_or("Playing"),
+                        app.local_activity.spotify_artist.as_deref().unwrap_or("")
+                    )
+                } else if app.local_activity.spotify_running {
+                    "Spotify: Running (Paused)".to_string()
+                } else {
+                    "Spotify: Not running".to_string()
+                };
+                ui.label(
+                    RichText::new(sp_txt)
+                        .size(11.5)
+                        .color(if app.local_activity.spotify_playing {
+                            Color32::from_rgb(29, 185, 84)
+                        } else {
+                            pal.text_dim
+                        }),
+                );
+                if ui.small_button("⏮").clicked() {
+                    send_spotify_media_cmd(SpotifyMediaCmd::Prev);
+                }
+                if ui.small_button("⏯").clicked() {
+                    send_spotify_media_cmd(SpotifyMediaCmd::PlayPause);
+                }
+                if ui.small_button("⏭").clicked() {
+                    send_spotify_media_cmd(SpotifyMediaCmd::Next);
+                }
+            });
+        },
+    );
+    if act_changed {
+        app.save_prefs();
+        app.push_presence_if_needed(true);
+    }
 
     ui.add_space(10.0);
     // Auto-updater & debug log

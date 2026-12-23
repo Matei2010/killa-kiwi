@@ -3,10 +3,10 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use killa_media::CaptureSource;
 use killa_protocol::{
-    AudioReceiverConfig, AudioSenderConfig, ChannelId, ChannelInfo, ChannelKind, ChatMessage,
-    ClientMsg, IdentityKeyPair, InviteLink, MessageId, NetworkConfig, RoomCipher, ServerMsg,
-    ServerStats, SoundboardClipInfo, ThemePreset, UserId, UserInfo, VideoReceiverConfig,
-    VideoSenderConfig,
+    ActivityInfo, AudioReceiverConfig, AudioSenderConfig, ChannelId, ChannelInfo, ChannelKind,
+    ChatMessage, ClientMsg, IdentityKeyPair, InviteLink, MessageId, NetworkConfig, OfflineMember,
+    PresenceStatus, RoomCipher, ServerMsg, ServerStats, SoundboardClipInfo, ThemePreset, UserId,
+    UserInfo, VideoReceiverConfig, VideoSenderConfig,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -14,11 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::activity::{ActivityMonitor, LocalActivitySnapshot};
 use crate::media_bridge::MediaBridge;
 use crate::net::{derive_bootstrap_room_cipher, spawn_client, NetCommand, NetEvent, NetHandle};
 use crate::theme::{
     card_shadow, draw_update_banner, install_system_fallback_fonts, segmented_button,
-    segmented_pill_frame, KillaPalette,
+    segmented_pill_frame, KillaPalette, UiCustomization,
 };
 use crate::ui::settings::SettingsTab;
 use crate::updater::{UpdateState, UpdaterHandle, DEFAULT_UPDATE_REPO};
@@ -30,6 +31,28 @@ struct ClientPrefs {
     theme: ThemePreset,
     #[serde(default)]
     update_repo: String,
+    #[serde(default)]
+    ui_custom: UiCustomization,
+    #[serde(default)]
+    selected_presence: PresenceStatus,
+    #[serde(default)]
+    custom_status: String,
+    #[serde(default = "default_auto_away_minutes")]
+    auto_away_minutes: u32,
+    #[serde(default = "default_true")]
+    share_game_activity: bool,
+    #[serde(default = "default_true")]
+    share_spotify_activity: bool,
+    #[serde(default)]
+    custom_game_override: String,
+}
+
+fn default_auto_away_minutes() -> u32 {
+    5
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn prefs_path() -> PathBuf {
@@ -72,6 +95,7 @@ pub struct LaunchOptions {
 pub struct KillaApp {
     pub rt: tokio::runtime::Runtime,
     pub theme: ThemePreset,
+    pub ui_custom: UiCustomization,
     pub active_tab: AppTab,
     pub settings_tab: SettingsTab,
 
@@ -95,6 +119,7 @@ pub struct KillaApp {
     // Channels, users & chat
     pub channels: Vec<ChannelInfo>,
     pub users: Vec<UserInfo>,
+    pub offline_members: Vec<OfflineMember>,
     pub active_text_channel: Option<ChannelId>,
     pub my_voice_channel: Option<ChannelId>,
     pub messages_by_channel: HashMap<ChannelId, Vec<ChatMessage>>,
@@ -145,6 +170,19 @@ pub struct KillaApp {
 
     // Optional automated smoke test exit
     smoke_frames_remaining: Option<u32>,
+
+    // Presence, Rich Activity (Game) & Spotify Plugin
+    pub activity_monitor: ActivityMonitor,
+    pub local_activity: LocalActivitySnapshot,
+    pub selected_presence: PresenceStatus,
+    pub effective_presence: PresenceStatus,
+    pub custom_status: String,
+    pub auto_away_minutes: u32,
+    pub share_game_activity: bool,
+    pub share_spotify_activity: bool,
+    pub custom_game_override: String,
+    last_presence_sent: Option<(PresenceStatus, String, ActivityInfo)>,
+    last_presence_poll: Instant,
 
     // Auto-updater (GitHub Releases)
     pub updater: UpdaterHandle,
@@ -204,11 +242,42 @@ impl KillaApp {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_UPDATE_REPO.to_string());
         let updater = UpdaterHandle::default();
+        let ui_custom = saved
+            .as_ref()
+            .map(|p| p.ui_custom.clone())
+            .unwrap_or_default();
         let theme = preview_theme
             .or_else(|| saved.as_ref().map(|p| p.theme))
             .unwrap_or(ThemePreset::KillaKiwiDark);
+        let selected_presence = saved
+            .as_ref()
+            .map(|p| p.selected_presence)
+            .unwrap_or(PresenceStatus::Online);
+        let custom_status = saved
+            .as_ref()
+            .map(|p| p.custom_status.clone())
+            .unwrap_or_default();
+        let auto_away_minutes = saved
+            .as_ref()
+            .map(|p| p.auto_away_minutes.clamp(1, 60))
+            .unwrap_or(5);
+        let share_game_activity = saved
+            .as_ref()
+            .map(|p| p.share_game_activity)
+            .unwrap_or(true);
+        let share_spotify_activity = saved
+            .as_ref()
+            .map(|p| p.share_spotify_activity)
+            .unwrap_or(true);
+        let custom_game_override = saved
+            .as_ref()
+            .map(|p| p.custom_game_override.clone())
+            .unwrap_or_default();
+        let my_accent = ui_custom.avatar_rgb;
+
         install_system_fallback_fonts(&cc.egui_ctx);
-        KillaPalette::for_preset(theme).apply_to_egui(&cc.egui_ctx);
+        KillaPalette::for_preset_with_custom(theme, &ui_custom)
+            .apply_to_egui(&cc.egui_ctx, ui_custom.density);
 
         let (dummy_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let media = MediaBridge::new(dummy_tx);
@@ -254,6 +323,7 @@ impl KillaApp {
         let mut app = Self {
             rt,
             theme,
+            ui_custom,
             active_tab: AppTab::Chat,
             settings_tab: SettingsTab::AudioSender,
             username: initial_username,
@@ -268,9 +338,10 @@ impl KillaApp {
             room_cipher: None,
             e2ee_enabled: true,
             my_user_id: None,
-            my_accent: [163, 230, 0],
+            my_accent,
             channels: Vec::new(),
             users: Vec::new(),
+            offline_members: Vec::new(),
             active_text_channel: None,
             my_voice_channel: None,
             messages_by_channel: HashMap::new(),
@@ -313,6 +384,17 @@ impl KillaApp {
             hk_deaf_id,
             hk_clip_id,
             smoke_frames_remaining: if smoke_test { Some(5) } else { None },
+            activity_monitor: ActivityMonitor::start(),
+            local_activity: LocalActivitySnapshot::default(),
+            selected_presence,
+            effective_presence: selected_presence,
+            custom_status,
+            auto_away_minutes,
+            share_game_activity,
+            share_spotify_activity,
+            custom_game_override,
+            last_presence_sent: None,
+            last_presence_poll: Instant::now() - std::time::Duration::from_secs(5),
             updater,
             update_repo,
             manual_update_toast_pending: false,
@@ -403,6 +485,16 @@ impl KillaApp {
                     hw_caps: app.media.hw_caps.clone(),
                     accent_color: [163, 230, 0],
                     network: NetworkConfig::default(),
+                    presence: PresenceStatus::Online,
+                    custom_status: "Grinding Ranked".into(),
+                    activity: ActivityInfo {
+                        game_name: Some("VALORANT".into()),
+                        game_details: None,
+                        game_started_unix_ms: Some(now_ms - 18 * 60_000),
+                        spotify_track: Some("Harder, Better, Faster, Stronger".into()),
+                        spotify_artist: Some("Daft Punk".into()),
+                        spotify_playing: true,
+                    },
                 },
                 UserInfo {
                     id: 2,
@@ -417,8 +509,32 @@ impl KillaApp {
                     hw_caps: app.media.hw_caps.clone(),
                     accent_color: [230, 40, 40],
                     network: NetworkConfig::default(),
+                    presence: PresenceStatus::Away,
+                    custom_status: String::new(),
+                    activity: ActivityInfo {
+                        game_name: Some("Counter-Strike 2".into()),
+                        game_details: None,
+                        game_started_unix_ms: Some(now_ms - 42 * 60_000),
+                        spotify_track: None,
+                        spotify_artist: None,
+                        spotify_playing: false,
+                    },
                 },
             ];
+            app.offline_members = vec![OfflineMember {
+                name: "Alex".into(),
+                accent_color: [96, 165, 250],
+                last_seen_unix_ms: now_ms - 3600_000,
+            }];
+            app.local_activity = LocalActivitySnapshot {
+                detected_game: Some("VALORANT".into()),
+                detected_game_started_unix_ms: Some(now_ms - 18 * 60_000),
+                spotify_running: true,
+                spotify_playing: true,
+                spotify_track: Some("Harder, Better, Faster, Stronger".into()),
+                spotify_artist: Some("Daft Punk".into()),
+                idle_secs: 0,
+            };
             app.media.peer_video_debug.write().insert(
                 2,
                 crate::media_bridge::PeerVideoDebug {
@@ -466,6 +582,13 @@ impl KillaApp {
             invite_input: self.invite_input.clone(),
             theme: self.theme,
             update_repo: self.update_repo.clone(),
+            ui_custom: self.ui_custom.clone(),
+            selected_presence: self.selected_presence,
+            custom_status: self.custom_status.clone(),
+            auto_away_minutes: self.auto_away_minutes,
+            share_game_activity: self.share_game_activity,
+            share_spotify_activity: self.share_spotify_activity,
+            custom_game_override: self.custom_game_override.clone(),
         };
         if let Ok(json) = serde_json::to_vec_pretty(&prefs) {
             let _ = std::fs::write(path, json);
@@ -473,12 +596,82 @@ impl KillaApp {
     }
 
     pub fn palette(&self) -> KillaPalette {
-        KillaPalette::for_preset(self.theme)
+        KillaPalette::for_preset_with_custom(self.theme, &self.ui_custom)
+    }
+
+    pub fn apply_appearance(&self, ctx: &egui::Context) {
+        KillaPalette::for_preset_with_custom(self.theme, &self.ui_custom)
+            .apply_to_egui(ctx, self.ui_custom.density);
     }
 
     pub fn set_theme(&mut self, preset: ThemePreset, ctx: &egui::Context) {
         self.theme = preset;
-        KillaPalette::for_preset(preset).apply_to_egui(ctx);
+        self.apply_appearance(ctx);
+        self.save_prefs();
+    }
+
+    pub fn set_presence_choice(&mut self, choice: PresenceStatus) {
+        self.selected_presence = choice;
+        self.effective_presence = choice;
+        self.last_presence_sent = None;
+        self.save_prefs();
+        self.push_presence_if_needed(true);
+    }
+
+    pub fn build_outbound_activity(&self) -> ActivityInfo {
+        let mut act = ActivityInfo::default();
+        if self.share_game_activity {
+            let manual = self.custom_game_override.trim();
+            if !manual.is_empty() {
+                act.game_name = Some(manual.to_string());
+            } else if let Some(g) = &self.local_activity.detected_game {
+                act.game_name = Some(g.clone());
+                act.game_started_unix_ms = self.local_activity.detected_game_started_unix_ms;
+            }
+        }
+        if self.share_spotify_activity && self.local_activity.spotify_playing {
+            act.spotify_playing = true;
+            act.spotify_track = self.local_activity.spotify_track.clone();
+            act.spotify_artist = self.local_activity.spotify_artist.clone();
+        }
+        act
+    }
+
+    pub fn push_presence_if_needed(&mut self, force: bool) {
+        let act = self.build_outbound_activity();
+        let next = (self.effective_presence, self.custom_status.clone(), act);
+        if !force && self.last_presence_sent.as_ref() == Some(&next) {
+            return;
+        }
+        if let Some(my_id) = self.my_user_id {
+            if let Some(me) = self.users.iter_mut().find(|u| u.id == my_id) {
+                me.presence = next.0;
+                me.custom_status = next.1.clone();
+                me.activity = next.2.clone();
+            }
+        }
+        if let Some(net) = &self.net {
+            net.send_ctrl(ClientMsg::UpdatePresence {
+                presence: next.0,
+                custom_status: next.1.clone(),
+                activity: next.2.clone(),
+            });
+            self.last_presence_sent = Some(next);
+        }
+    }
+
+    pub fn push_avatar_color(&mut self) {
+        self.my_accent = self.ui_custom.avatar_rgb;
+        if let Some(my_id) = self.my_user_id {
+            if let Some(me) = self.users.iter_mut().find(|u| u.id == my_id) {
+                me.accent_color = self.my_accent;
+            }
+        }
+        if let Some(net) = &self.net {
+            net.send_ctrl(ClientMsg::UpdateProfile {
+                accent_color: self.my_accent,
+            });
+        }
         self.save_prefs();
     }
 
@@ -567,6 +760,7 @@ impl KillaApp {
 
     pub fn join_voice_channel(&mut self, channel_id: ChannelId) {
         self.my_voice_channel = Some(channel_id);
+        self.active_tab = AppTab::Stage;
         self.sync_media_runtime();
         self.media.play_builtin_sfx("builtin:join");
         if let Some(net) = &self.net {
@@ -896,6 +1090,28 @@ impl KillaApp {
             }
         }
 
+        // Poll Windows idle timer (Auto-Away when Online), Game Rich Presence & Spotify Plugin.
+        if self.last_presence_poll.elapsed() >= std::time::Duration::from_secs(1) {
+            self.last_presence_poll = Instant::now();
+            if self.persist_prefs || self.net.is_some() {
+                self.local_activity = self.activity_monitor.snapshot();
+                let idle_limit_secs = (self.auto_away_minutes.clamp(1, 60) as u64) * 60;
+                self.effective_presence = match self.selected_presence {
+                    PresenceStatus::Online => {
+                        if self.local_activity.idle_secs >= idle_limit_secs {
+                            PresenceStatus::Away
+                        } else {
+                            PresenceStatus::Online
+                        }
+                    }
+                    other => other,
+                };
+                if self.connected {
+                    self.push_presence_if_needed(false);
+                }
+            }
+        }
+
         // Expire old toasts
         while let Some((_, ts)) = self.toasts.front() {
             if ts.elapsed().as_secs() >= 4 {
@@ -934,15 +1150,19 @@ impl KillaApp {
                 soundboard,
                 stats,
                 update_repo,
+                offline_members,
                 ..
             } => {
                 self.my_user_id = Some(user_id);
                 self.server_name = server_name;
                 self.channels = channels;
                 self.users = users;
+                self.offline_members = offline_members;
                 self.soundboard_clips = soundboard;
                 self.server_stats = stats;
                 self.sync_media_runtime();
+                self.last_presence_sent = None;
+                self.push_presence_if_needed(true);
                 let repo_changed = !update_repo.trim().is_empty()
                     && update_repo.trim() != self.update_repo.trim();
                 if repo_changed {
@@ -1085,11 +1305,14 @@ impl KillaApp {
             ServerMsg::SoundboardPlayed {
                 clip_id, by_name, ..
             } => {
-                self.media.play_builtin_sfx(&clip_id);
-                self.push_toast(format!("🔊 {by_name} played SFX"));
+                if self.effective_presence != PresenceStatus::DoNotDisturb {
+                    self.media.play_builtin_sfx(&clip_id);
+                    self.push_toast(format!("🔊 {by_name} played SFX"));
+                }
             }
             ServerMsg::Pong { .. } => {}
             ServerMsg::Stats(s) => self.server_stats = s,
+            ServerMsg::OfflineMembersUpdated(list) => self.offline_members = list,
             ServerMsg::PeerEndpointsUpdated(_)
             | ServerMsg::PunchNow { .. }
             | ServerMsg::RelayTreeUpdated(_)
@@ -1137,8 +1360,9 @@ impl eframe::App for KillaApp {
                     crate::ui::sidebar::show_nav_rail(self, ui);
                 });
 
+            let sb_w = self.ui_custom.sidebar_width.clamp(220.0, 300.0);
             egui::Panel::left("killa_sidebar")
-                .exact_size(244.0)
+                .exact_size(sb_w)
                 .resizable(false)
                 .frame(
                     egui::Frame::new()

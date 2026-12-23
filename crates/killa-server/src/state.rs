@@ -1,6 +1,7 @@
 use dashmap::DashMap;
 use killa_protocol::{
-    AudioReceiverConfig, ServerMsg, ServerStats, UserId, UserInfo, VideoReceiverConfig,
+    AudioReceiverConfig, OfflineMember, ServerMsg, ServerStats, UserId, UserInfo,
+    VideoReceiverConfig,
 };
 use parking_lot::{Mutex, RwLock};
 use quinn::Connection;
@@ -112,6 +113,7 @@ pub struct ServerState {
     pub update_repo: String,
     pub db: Arc<Database>,
     pub peers: DashMap<UserId, Arc<PeerState>>,
+    pub offline_members: DashMap<String, OfflineMember>,
     pub next_user_id: AtomicU32,
     pub metrics: ServerMetrics,
 }
@@ -146,9 +148,20 @@ impl ServerState {
             update_repo,
             db,
             peers: DashMap::new(),
+            offline_members: DashMap::new(),
             next_user_id: AtomicU32::new(1),
             metrics,
         })
+    }
+
+    pub fn snapshot_offline_members(&self) -> Vec<OfflineMember> {
+        let mut list: Vec<OfflineMember> = self
+            .offline_members
+            .iter()
+            .map(|e| e.value().clone())
+            .collect();
+        list.sort_by(|a, b| b.last_seen_unix_ms.cmp(&a.last_seen_unix_ms));
+        list
     }
 
     #[inline]

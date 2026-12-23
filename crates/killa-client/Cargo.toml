@@ -36,3 +36,6 @@ image.workspace = true
 rfd.workspace = true
 global-hotkey.workspace = true
 ureq.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

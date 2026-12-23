@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use killa_protocol::{
-    AudioSenderConfig, BlobStreamReq, BlobStreamResp, ClientMsg, NetworkConfig, ServerMsg,
-    SoundboardClipInfo, UserInfo, MAX_CONTROL_MSG_BYTES,
+    ActivityInfo, AudioSenderConfig, BlobStreamReq, BlobStreamResp, ClientMsg, NetworkConfig,
+    OfflineMember, PresenceStatus, ServerMsg, SoundboardClipInfo, UserInfo, MAX_CONTROL_MSG_BYTES,
 };
 use parking_lot::RwLock;
 use quinn::{Connection, RecvStream, SendStream};
@@ -107,6 +107,9 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         hw_caps,
         accent_color,
         network: NetworkConfig::default(),
+        presence: PresenceStatus::Online,
+        custom_status: String::new(),
+        activity: ActivityInfo::default(),
     };
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ServerMsg>(256);
@@ -121,10 +124,16 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     });
 
     state.peers.insert(user_id, peer.clone());
+    // User is now connected: remove from offline members list if present.
+    let was_offline = state
+        .offline_members
+        .remove(&display_name.to_ascii_lowercase())
+        .is_some();
     info!("peer #{user_id} '{display_name}' joined from {remote}");
 
     let channels = state.db.list_channels().unwrap_or_default();
     let soundboard = state.db.list_soundboard_clips().unwrap_or_default();
+    let offline_snapshot = state.snapshot_offline_members();
     let welcome = ServerMsg::Welcome {
         user_id,
         server_name: state.server_name.clone(),
@@ -134,6 +143,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         stats: state.snapshot_stats(1.0),
         max_upload_mb: state.max_upload_mb,
         update_repo: state.update_repo.clone(),
+        offline_members: offline_snapshot.clone(),
     };
     if let Err(e) = write_json_frame(&mut send, &welcome).await {
         warn!("failed sending Welcome to #{user_id}: {e}");
@@ -142,6 +152,9 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     }
 
     state.broadcast_ctrl(ServerMsg::UserJoined(user_info), Some(user_id));
+    if was_offline {
+        state.broadcast_ctrl(ServerMsg::OfflineMembersUpdated(offline_snapshot), None);
+    }
 
     // Task 1: reliable control writer (tracks control egress bytes toward monthly quota).
     let w_state = state.clone();
@@ -199,8 +212,28 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     writer_task.abort();
     datagram_task.abort();
     blob_task.abort();
+    let last_accent = peer.info.read().accent_color;
     state.peers.remove(&user_id);
+    // Mark user offline when connection drops or app closes (unless another session with the same name is still online).
+    let still_online = state
+        .peers
+        .iter()
+        .any(|p| p.value().info.read().name.eq_ignore_ascii_case(&display_name));
+    if !still_online {
+        state.offline_members.insert(
+            display_name.to_ascii_lowercase(),
+            OfflineMember {
+                name: display_name.clone(),
+                accent_color: last_accent,
+                last_seen_unix_ms: Utc::now().timestamp_millis(),
+            },
+        );
+    }
     state.broadcast_ctrl(ServerMsg::UserLeft { user_id }, None);
+    state.broadcast_ctrl(
+        ServerMsg::OfflineMembersUpdated(state.snapshot_offline_members()),
+        None,
+    );
     info!("peer #{user_id} '{display_name}' left");
 }
 
@@ -427,6 +460,29 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
         }
         ClientMsg::SetServerEcho { enabled } => {
             peer.echo_enabled.store(enabled, Ordering::Relaxed);
+        }
+        ClientMsg::UpdatePresence {
+            presence,
+            custom_status,
+            activity,
+        } => {
+            let clean_status: String = custom_status.trim().chars().take(64).collect();
+            let updated = {
+                let mut info = peer.info.write();
+                info.presence = presence;
+                info.custom_status = clean_status;
+                info.activity = activity;
+                info.clone()
+            };
+            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+        }
+        ClientMsg::UpdateProfile { accent_color } => {
+            let updated = {
+                let mut info = peer.info.write();
+                info.accent_color = accent_color;
+                info.clone()
+            };
+            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
         }
         // Legacy P2P messages from pre-v0.4.0 clients: harmlessly ignored during auto-update.
         ClientMsg::AnnounceP2p { .. }

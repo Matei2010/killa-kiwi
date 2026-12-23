@@ -1,3 +1,4 @@
+mod activity;
 mod app;
 mod media_bridge;
 mod net;
@@ -210,6 +211,11 @@ fn main() -> eframe::Result<()> {
     let preview_theme = match args.preview_theme.as_deref() {
         Some("light") => Some(killa_protocol::ThemePreset::KillaDryLight),
         Some("energy") => Some(killa_protocol::ThemePreset::KillaEnergy),
+        Some("midnight") => Some(killa_protocol::ThemePreset::MidnightCyan),
+        Some("crimson") => Some(killa_protocol::ThemePreset::CyberCrimson),
+        Some("nordic") => Some(killa_protocol::ThemePreset::NordicFrost),
+        Some("vapor") => Some(killa_protocol::ThemePreset::VaporMint),
+        Some("custom") => Some(killa_protocol::ThemePreset::Custom),
         Some("dark") => Some(killa_protocol::ThemePreset::KillaKiwiDark),
         _ => None,
     };

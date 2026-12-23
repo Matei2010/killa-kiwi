@@ -11,7 +11,9 @@ use crate::updater::UpdateState;
 pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
     let full_rect = ui.max_rect();
-    paint_ambient_backdrop(ui.painter(), full_rect, &pal);
+    if app.ui_custom.ambient_glow {
+        paint_ambient_backdrop(ui.painter(), full_rect, &pal);
+    }
 
     // Top bar: version + manual Update button on the left, segmented theme switcher on the right.
     egui::Frame::new()
@@ -102,10 +104,24 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("connect_theme_picker")
+                        .width(142.0)
+                        .selected_text(format!("Style: {}", preset_short_label(app.theme)))
+                        .show_ui(ui, |ui| {
+                            for &preset in ThemePreset::all() {
+                                if ui
+                                    .selectable_label(app.theme == preset, preset_short_label(preset))
+                                    .clicked()
+                                {
+                                    app.set_theme(preset, ui.ctx());
+                                }
+                            }
+                        });
                     segmented_pill_frame(&pal).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for preset in [
+                                ThemePreset::MidnightCyan,
                                 ThemePreset::KillaEnergy,
                                 ThemePreset::KillaDryLight,
                                 ThemePreset::KillaKiwiDark,
@@ -149,7 +165,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 egui::Frame::new()
                     .fill(pal.panel)
                     .stroke(Stroke::new(1.0, pal.border))
-                    .corner_radius(CornerRadius::same(16))
+                    .corner_radius(CornerRadius::same(pal.corner_radius.clamp(6, 20)))
                     .shadow(card_shadow(&pal))
                     .inner_margin(Margin::same(28))
                     .show(ui, |ui| {
