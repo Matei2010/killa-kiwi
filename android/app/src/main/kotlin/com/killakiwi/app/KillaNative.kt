@@ -1,0 +1,196 @@
+package com.killakiwi.app
+
+import org.json.JSONObject
+
+object KillaNative {
+    @Volatile
+    var loaded: Boolean = false
+        private set
+
+    @Volatile
+    var loadError: String? = null
+        private set
+
+    init {
+        try {
+            System.loadLibrary("killa_android_core")
+            loaded = true
+        } catch (t: Throwable) {
+            loaded = false
+            loadError = t.message ?: "Failed to load native QUIC library"
+        }
+    }
+
+    external fun nativeConnect(invite: String, username: String): Boolean
+    external fun nativeDisconnect()
+    external fun nativeSendMessage(channelId: Long, content: String, encrypted: Boolean)
+    external fun nativeSetPresence(presence: String, customStatus: String)
+    external fun nativePollSnapshot(): String
+}
+
+data class KillaChannel(
+    val id: Long,
+    val name: String,
+    val isVoice: Boolean,
+)
+
+data class KillaMessage(
+    val id: Long,
+    val channelId: Long,
+    val authorId: Long,
+    val authorName: String,
+    val content: String,
+    val encrypted: Boolean,
+    val timestampUnixMs: Long,
+    val edited: Boolean,
+)
+
+data class KillaUser(
+    val id: Long,
+    val name: String,
+    val voiceChannel: Long?,
+    val isStreaming: Boolean,
+    val presence: String,
+    val customStatus: String,
+    val gameName: String?,
+    val spotifyTrack: String?,
+    val spotifyArtist: String?,
+    val accentRgb: Triple<Int, Int, Int>,
+)
+
+data class KillaOfflineMember(
+    val name: String,
+    val accentRgb: Triple<Int, Int, Int>,
+)
+
+data class KillaSnapshot(
+    val connected: Boolean = false,
+    val connecting: Boolean = false,
+    val statusError: String? = null,
+    val serverName: String = "",
+    val myUserId: Long? = null,
+    val rttMs: Float = 0f,
+    val monthEgressBytes: Long = 0L,
+    val monthQuotaBytes: Long = 10240L * 1024L * 1024L * 1024L,
+    val channels: List<KillaChannel> = emptyList(),
+    val users: List<KillaUser> = emptyList(),
+    val offlineMembers: List<KillaOfflineMember> = emptyList(),
+    val messagesByChannel: Map<Long, List<KillaMessage>> = emptyMap(),
+)
+
+fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
+    if (rawJson.isBlank()) return KillaSnapshot()
+    return try {
+        val root = JSONObject(rawJson)
+        val channels = mutableListOf<KillaChannel>()
+        val chArr = root.optJSONArray("channels")
+        if (chArr != null) {
+            for (i in 0 until chArr.length()) {
+                val c = chArr.getJSONObject(i)
+                val kind = c.optString("kind", "Text")
+                channels.add(
+                    KillaChannel(
+                        id = c.optLong("id", 0L),
+                        name = c.optString("name", "general"),
+                        isVoice = kind.equals("Voice", ignoreCase = true),
+                    )
+                )
+            }
+        }
+
+        val users = mutableListOf<KillaUser>()
+        val uArr = root.optJSONArray("users")
+        if (uArr != null) {
+            for (i in 0 until uArr.length()) {
+                val u = uArr.getJSONObject(i)
+                val rgbArr = u.optJSONArray("accent_color")
+                val rgb = if (rgbArr != null && rgbArr.length() >= 3) {
+                    Triple(rgbArr.optInt(0, 163), rgbArr.optInt(1, 230), rgbArr.optInt(2, 0))
+                } else {
+                    Triple(163, 230, 0)
+                }
+                val act = u.optJSONObject("activity")
+                val gameName = act?.optString("game_name", "")?.takeIf { it.isNotBlank() && it != "null" }
+                val spTrack = act?.optString("spotify_track", "")?.takeIf { it.isNotBlank() && it != "null" }
+                val spArtist = act?.optString("spotify_artist", "")?.takeIf { it.isNotBlank() && it != "null" }
+                val spPlaying = act?.optBoolean("spotify_playing", false) == true
+                users.add(
+                    KillaUser(
+                        id = u.optLong("id", 0L),
+                        name = u.optString("name", "User"),
+                        voiceChannel = if (u.isNull("voice_channel")) null else u.optLong("voice_channel"),
+                        isStreaming = !u.isNull("streaming"),
+                        presence = u.optString("presence", "Online"),
+                        customStatus = u.optString("custom_status", ""),
+                        gameName = gameName,
+                        spotifyTrack = if (spPlaying) spTrack else null,
+                        spotifyArtist = if (spPlaying) spArtist else null,
+                        accentRgb = rgb,
+                    )
+                )
+            }
+        }
+
+        val offline = mutableListOf<KillaOfflineMember>()
+        val offArr = root.optJSONArray("offline_members")
+        if (offArr != null) {
+            for (i in 0 until offArr.length()) {
+                val m = offArr.getJSONObject(i)
+                val rgbArr = m.optJSONArray("accent_color")
+                val rgb = if (rgbArr != null && rgbArr.length() >= 3) {
+                    Triple(rgbArr.optInt(0, 120), rgbArr.optInt(1, 130), rgbArr.optInt(2, 140))
+                } else {
+                    Triple(120, 130, 140)
+                }
+                offline.add(KillaOfflineMember(m.optString("name", "User"), rgb))
+            }
+        }
+
+        val msgMap = mutableMapOf<Long, List<KillaMessage>>()
+        val msgsObj = root.optJSONObject("messages_by_channel")
+        if (msgsObj != null) {
+            val keys = msgsObj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val chId = k.toLongOrNull() ?: continue
+                val arr = msgsObj.optJSONArray(k) ?: continue
+                val list = mutableListOf<KillaMessage>()
+                for (i in 0 until arr.length()) {
+                    val m = arr.getJSONObject(i)
+                    list.add(
+                        KillaMessage(
+                            id = m.optLong("id", 0L),
+                            channelId = m.optLong("channel_id", chId),
+                            authorId = m.optLong("author_id", 0L),
+                            authorName = m.optString("author_name", "User"),
+                            content = m.optString("content", ""),
+                            encrypted = m.optBoolean("encrypted", false),
+                            timestampUnixMs = m.optLong("timestamp_unix_ms", 0L),
+                            edited = m.optBoolean("edited", false),
+                        )
+                    )
+                }
+                msgMap[chId] = list
+            }
+        }
+
+        val stats = root.optJSONObject("server_stats")
+        KillaSnapshot(
+            connected = root.optBoolean("connected", false),
+            connecting = root.optBoolean("connecting", false),
+            statusError = if (root.isNull("status_error")) null else root.optString("status_error"),
+            serverName = root.optString("server_name", "Killa Kiwi HQ"),
+            myUserId = if (root.isNull("my_user_id")) null else root.optLong("my_user_id"),
+            rttMs = root.optDouble("rtt_ms", 0.0).toFloat(),
+            monthEgressBytes = stats?.optLong("month_egress_bytes", 0L) ?: 0L,
+            monthQuotaBytes = stats?.optLong("month_quota_bytes", 10240L * 1024L * 1024L * 1024L)
+                ?: (10240L * 1024L * 1024L * 1024L),
+            channels = channels,
+            users = users,
+            offlineMembers = offline,
+            messagesByChannel = msgMap,
+        )
+    } catch (_: Throwable) {
+        KillaSnapshot()
+    }
+}

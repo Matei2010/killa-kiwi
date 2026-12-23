@@ -6,6 +6,7 @@ members = [
     "crates/killa-media",
     "crates/killa-client",
     "crates/killa-bench",
+    "crates/killa-android-core",
 ]
 
 [workspace.package]
