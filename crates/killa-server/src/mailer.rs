@@ -98,7 +98,7 @@ pub async fn send_code_email(
     let mut io = BufReader::new(tls_stream);
 
     expect_code(&mut io, 220).await?;
-    send_cmd(&mut io, "EHLO killa-kiwi.local").await?;
+    send_cmd(&mut io, "EHLO mail.gmail.com").await?;
     expect_code(&mut io, 250).await?;
 
     send_cmd(&mut io, "AUTH LOGIN").await?;
@@ -115,14 +115,10 @@ pub async fn send_code_email(
     send_cmd(&mut io, "DATA").await?;
     expect_code(&mut io, 354).await?;
 
-    let msg_id = format!(
-        "<killa-{}-{}@killa-kiwi.local>",
-        chrono::Utc::now().timestamp_millis(),
-        code
-    );
+    let date_hdr = chrono::Utc::now().to_rfc2822();
     let raw_msg = format!(
-        "From: {}\r\nTo: <{to_email}>\r\nSubject: {subject}\r\nMessage-ID: {msg_id}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body_text}\r\n.\r\n",
-        cfg.from_header
+        "Date: {date_hdr}\r\nFrom: {}\r\nReply-To: {}\r\nTo: <{to_email}>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body_text}\r\n.\r\n",
+        cfg.from_header, cfg.username
     );
     io.get_mut().write_all(raw_msg.as_bytes()).await?;
     io.get_mut().flush().await?;
