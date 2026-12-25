@@ -5,10 +5,16 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.util.LruCache
+import android.widget.ImageView
+import androidx.compose.ui.viewinterop.AndroidView
+import java.nio.ByteBuffer
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -109,6 +115,26 @@ private fun normalizeCosmeticKey(raw: String?): String {
 
 private val BITMAP_CACHE = LruCache<Int, ImageBitmap>(64)
 
+private fun isGifHeader(bytes: ByteArray): Boolean {
+    return bytes.size >= 6 &&
+        bytes[0] == 'G'.code.toByte() &&
+        bytes[1] == 'I'.code.toByte() &&
+        bytes[2] == 'F'.code.toByte() &&
+        bytes[3] == '8'.code.toByte() &&
+        (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
+        bytes[5] == 'a'.code.toByte()
+}
+
+private fun decodeB64RawBytes(b64: String?): ByteArray? {
+    val clean = b64?.trim() ?: return null
+    if (clean.isEmpty()) return null
+    return try {
+        Base64.decode(clean, Base64.DEFAULT)
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 private fun decodeB64Bitmap(b64: String?): ImageBitmap? {
     val clean = b64?.trim() ?: return null
     if (clean.isEmpty()) return null
@@ -122,6 +148,66 @@ private fun decodeB64Bitmap(b64: String?): ImageBitmap? {
         img
     } catch (_: Throwable) {
         null
+    }
+}
+
+private fun readAnimatedGifB64FromUri(ctx: Context, uri: Uri): String? {
+    return try {
+        val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        if (!isGifHeader(bytes)) return null
+        // Cap at 740 KB binary (~986 KB base64) to fit cleanly under server's 1 MiB base64 limit.
+        if (bytes.size > 740 * 1024) return null
+        Base64.encodeToString(bytes, Base64.NO_WRAP)
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+@Composable
+private fun AvatarMediaContent(
+    b64: String?,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+) {
+    val rawBytes = remember(b64) { decodeB64RawBytes(b64) }
+    val isAnimGif = rawBytes != null && isGifHeader(rawBytes) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
+    if (isAnimGif && rawBytes != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        AndroidView(
+            modifier = modifier,
+            factory = { context ->
+                ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                }
+            },
+            update = { view ->
+                val tagKey = b64.hashCode()
+                if (view.tag != tagKey) {
+                    view.tag = tagKey
+                    try {
+                        val src = ImageDecoder.createSource(ByteBuffer.wrap(rawBytes))
+                        val drawable = ImageDecoder.decodeDrawable(src)
+                        view.setImageDrawable(drawable)
+                        if (drawable is AnimatedImageDrawable) {
+                            drawable.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                            drawable.start()
+                        }
+                    } catch (_: Throwable) {
+                        val bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                        if (bmp != null) view.setImageBitmap(bmp)
+                    }
+                }
+            },
+        )
+    } else {
+        val bmp = remember(b64) { decodeB64Bitmap(b64) }
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.Crop,
+                modifier = modifier,
+            )
+        }
     }
 }
 
@@ -335,7 +421,7 @@ private fun KillaAvatar(
     cutoutBg: Color = Color.Black,
 ) {
     val cosKey = normalizeCosmeticKey(cosmetic)
-    val bmp = remember(avatarB64) { decodeB64Bitmap(avatarB64) }
+    val hasImg = !avatarB64.isNullOrBlank()
     val boxSize = if (cosKey != "none") size + 12.dp else size + 4.dp
     val dotCol = when (presence?.lowercase()) {
         "away" -> Color(0xFFF59E0B)
@@ -353,11 +439,10 @@ private fun KillaAvatar(
                 .background(Color(accentRgb.first, accentRgb.second, accentRgb.third)),
             contentAlignment = Alignment.Center,
         ) {
-            if (bmp != null) {
-                Image(
-                    bitmap = bmp,
+            if (hasImg) {
+                AvatarMediaContent(
+                    b64 = avatarB64,
                     contentDescription = name,
-                    contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize(),
                 )
             } else {
@@ -519,7 +604,7 @@ private fun KillaServerIcon(
     fgColor: Color,
     borderColor: Color,
 ) {
-    val bmp = remember(iconB64) { decodeB64Bitmap(iconB64) }
+    val hasIcon = !iconB64.isNullOrBlank()
     val initials = remember(name) {
         val parts = name.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (parts.size >= 2) "${parts[0].first()}${parts[1].first()}".uppercase()
@@ -533,11 +618,10 @@ private fun KillaServerIcon(
             .border(1.dp, borderColor, RoundedCornerShape(8.dp)),
         contentAlignment = Alignment.Center,
     ) {
-        if (bmp != null) {
-            Image(
-                bitmap = bmp,
+        if (hasIcon) {
+            AvatarMediaContent(
+                b64 = iconB64,
                 contentDescription = name,
-                contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
@@ -2034,20 +2118,91 @@ private fun SettingsTab(
 ) {
     val ctx = LocalContext.current
     var pendingCropBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var pendingGifB64 by remember { mutableStateOf<String?>(null) }
     var pendingCropIsServer by remember { mutableStateOf(false) }
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            decodeBitmapFromUri(ctx, uri)?.let { bmp ->
+            val gifB64 = readAnimatedGifB64FromUri(ctx, uri)
+            if (gifB64 != null) {
                 pendingCropIsServer = false
-                pendingCropBitmap = bmp
+                pendingGifB64 = gifB64
+            } else {
+                decodeBitmapFromUri(ctx, uri)?.let { bmp ->
+                    pendingCropIsServer = false
+                    pendingCropBitmap = bmp
+                }
             }
         }
     }
     val serverIconPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            decodeBitmapFromUri(ctx, uri)?.let { bmp ->
+            val gifB64 = readAnimatedGifB64FromUri(ctx, uri)
+            if (gifB64 != null) {
                 pendingCropIsServer = true
-                pendingCropBitmap = bmp
+                pendingGifB64 = gifB64
+            } else {
+                decodeBitmapFromUri(ctx, uri)?.let { bmp ->
+                    pendingCropIsServer = true
+                    pendingCropBitmap = bmp
+                }
+            }
+        }
+    }
+    pendingGifB64?.let { gifB64 ->
+        Dialog(onDismissRequest = { pendingGifB64 = null }) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(pal.panel)
+                    .border(1.dp, pal.border, RoundedCornerShape(16.dp))
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(
+                    if (pendingCropIsServer) "Animated GIF Server Picture" else "Animated GIF Profile Picture",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = pal.text,
+                )
+                Box(
+                    modifier = Modifier
+                        .size(136.dp)
+                        .clip(if (pendingCropIsServer) RoundedCornerShape(22.dp) else CircleShape)
+                        .background(pal.bg)
+                        .border(2.dp, pal.accent, if (pendingCropIsServer) RoundedCornerShape(22.dp) else CircleShape),
+                ) {
+                    AvatarMediaContent(
+                        b64 = gifB64,
+                        contentDescription = "GIF Preview",
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { pendingGifB64 = null },
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Cancel") }
+                    Button(
+                        onClick = {
+                            if (pendingCropIsServer) {
+                                onUpdateServerIcon(gifB64)
+                            } else {
+                                onUpdateMyProfile(gifB64, true, myCosmetic)
+                            }
+                            pendingGifB64 = null
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = pal.accent,
+                            contentColor = if (pal.isLight) Color.White else pal.bg,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    ) { Text("Use Animated GIF", fontWeight = FontWeight.Bold) }
+                }
             }
         }
     }

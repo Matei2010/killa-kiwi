@@ -22,6 +22,7 @@ pub trait VideoEncoder: Send {
     fn backend_name(&self) -> &str;
     fn encode(&mut self, rgba: &[u8], width: u32, height: u32, force_keyframe: bool) -> Result<Vec<EncodedVideoFrame>>;
     fn set_bitrate_kbps(&mut self, bitrate_kbps: u32);
+    fn set_lossy_quality(&mut self, _lossy: bool, _quality: u8) {}
 }
 
 pub trait VideoDecoder: Send {
@@ -177,6 +178,10 @@ impl VideoEncoder for RawEncoderAdapter {
     }
 
     fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) {}
+
+    fn set_lossy_quality(&mut self, lossy: bool, quality: u8) {
+        self.inner.set_lossy_quality(lossy, quality);
+    }
 }
 
 struct UnsupportedDecoderAdapter {
@@ -252,6 +257,11 @@ mod mf {
     const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
     const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID = GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
     const CODECAPI_AV_ENC_COMMON_MEAN_BITRATE: GUID = GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
+    const CODECAPI_AV_ENC_COMMON_MAX_BITRATE: GUID = GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+    const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID = GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c4d423);
+    const CODECAPI_AV_ENC_COMMON_QUALITY: GUID = GUID::from_u128(0xfcbf57a3_7ea5_4b0c_9644_69b40c39c391);
+    const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID = GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
+    const CODECAPI_AV_ENC_VIDEO_MAX_QP: GUID = GUID::from_u128(0xaa2f4a79_f100_44d8_8f0f_5b3f8f3c6a3d);
     const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID = GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
     const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 
@@ -623,11 +633,40 @@ mod mf {
 
         fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) {
             if let Some(api) = &self.codec_api {
+                let bps = bitrate_kbps.clamp(400, 80_000).saturating_mul(1000);
+                let max_bps = bps.saturating_mul(13) / 10;
                 unsafe {
                     let _ = api.SetValue(
                         &CODECAPI_AV_ENC_COMMON_MEAN_BITRATE,
-                        &VARIANT::from(bitrate_kbps.saturating_mul(1000)),
+                        &VARIANT::from(bps),
                     );
+                    let _ = api.SetValue(
+                        &CODECAPI_AV_ENC_COMMON_MAX_BITRATE,
+                        &VARIANT::from(max_bps),
+                    );
+                }
+            }
+        }
+
+        fn set_lossy_quality(&mut self, lossy: bool, quality: u8) {
+            let q = quality.clamp(15, 100) as u32;
+            if let Some(api) = &self.codec_api {
+                unsafe {
+                    if lossy {
+                        // eAVEncCommonRateControlMode_LowDelayVBR (4) / Quality-biased fast lossy encoding.
+                        let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &VARIANT::from(4u32));
+                        let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY, &VARIANT::from(q));
+                        // Bias toward speed & tighter lossy compression (lower = faster/lossier).
+                        let qvs = ((q as u32) / 2).clamp(10, 50);
+                        let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(qvs));
+                        // Higher MaxQP lets the encoder drop fine detail instead of stalling FPS under motion.
+                        let max_qp = (51u32).saturating_sub((q.saturating_sub(15)) * 18 / 85).clamp(28, 51);
+                        let _ = api.SetValue(&CODECAPI_AV_ENC_VIDEO_MAX_QP, &VARIANT::from(max_qp));
+                    } else {
+                        let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &VARIANT::from(0u32)); // CBR/balanced
+                        let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY, &VARIANT::from(q.max(70)));
+                        let _ = api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &VARIANT::from(65u32));
+                    }
                 }
             }
         }

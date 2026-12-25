@@ -34,15 +34,21 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     }
 
-    // Gather all active streamers in our voice channel (including self if streaming!).
-    let streamers: Vec<(UserId, String, Option<killa_protocol::VideoSenderConfig>)> = app
-        .users
-        .iter()
-        .filter(|u| u.streaming.is_some())
-        .map(|u| (u.id, u.name.clone(), u.streaming.clone()))
-        .collect();
+    // Gather ONLY active streamers in our CURRENT voice channel!
+    // If you left the voice call, you must NEVER see someone's stream on the Stage.
+    let streamers: Vec<(UserId, String, Option<killa_protocol::VideoSenderConfig>)> =
+        if let Some(my_vc) = app.my_voice_channel {
+            app.users
+                .iter()
+                .filter(|u| u.streaming.is_some() && u.voice_channel == Some(my_vc))
+                .map(|u| (u.id, u.name.clone(), u.streaming.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     if streamers.is_empty() {
+        let in_vc = app.my_voice_channel.is_some();
         let card_w = 460.0_f32.min((ui.available_width() - 32.0).max(280.0));
         let top_pad = ((ui.available_height() - 260.0) * 0.42).max(24.0);
         let left_pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
@@ -76,17 +82,23 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         );
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new("Ready for 120 FPS Streaming")
-                                .size(20.0)
-                                .strong()
-                                .color(pal.text),
+                            RichText::new(if in_vc {
+                                "Ready for 120 FPS Streaming"
+                            } else {
+                                "Join a Voice Channel"
+                            })
+                            .size(20.0)
+                            .strong()
+                            .color(pal.text),
                         );
                         ui.add_space(6.0);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(
-                                    "Join a voice channel and start sharing your screen or game window with zero-transcode GPU encoding.",
-                                )
+                                RichText::new(if in_vc {
+                                    "Start sharing your screen or game window with hardware GPU encoding and adaptive bitrate."
+                                } else {
+                                    "Join a voice channel from the sidebar to watch active streams or share your screen."
+                                })
                                 .size(12.5)
                                 .color(pal.text_dim),
                             )
@@ -94,10 +106,14 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                         );
                         ui.add_space(18.0);
                         let btn = egui::Button::new(
-                            RichText::new("Go Live (120 FPS)")
-                                .size(13.0)
-                                .strong()
-                                .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
+                            RichText::new(if in_vc {
+                                "Go Live (120 FPS)"
+                            } else {
+                                "Join Voice & Go Live"
+                            })
+                            .size(13.0)
+                            .strong()
+                            .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
                         )
                         .fill(pal.accent)
                         .stroke(Stroke::NONE)
@@ -364,8 +380,18 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             let stats_txt = if let Some(latest) =
                                 app.media.latest_frames.read().get(&uid)
                             {
+                                let abr_tag = if !is_remote && app.video_sender.adaptive_bitrate {
+                                    let (abr_cur, abr_ceil) = app.media.abr_status();
+                                    if abr_cur > 0 && abr_cur < abr_ceil {
+                                        format!(" · ABR {abr_cur}k")
+                                    } else {
+                                        " · ABR".to_string()
+                                    }
+                                } else {
+                                    String::new()
+                                };
                                 format!(
-                                    "{}×{} · {:.0} FPS · {} kbps",
+                                    "{}×{} · {:.0} FPS · {} kbps{abr_tag}",
                                     latest.width, latest.height, latest.fps, latest.kbps
                                 )
                             } else if let Some(sc) = st_cfg {
@@ -546,6 +572,15 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 
 /// Render native OS Picture-in-Picture (PiP) pop-out windows using `egui::ViewportBuilder`.
 pub fn render_pip_viewports(app: &mut KillaApp, ctx: &egui::Context) {
+    let Some(my_vc) = app.my_voice_channel else {
+        app.pip_streams.clear();
+        return;
+    };
+    app.pip_streams.retain(|&uid| {
+        app.users
+            .iter()
+            .any(|u| u.id == uid && u.streaming.is_some() && u.voice_channel == Some(my_vc))
+    });
     let pip_ids = app.pip_streams.clone();
     let mut to_close = Vec::new();
     let pal = app.palette();

@@ -685,6 +685,65 @@ pub fn compute_crop_square(
     (x0, y0, crop_side, clamped_ox, clamped_oy)
 }
 
+/// Crop every frame of an animated GIF using exact `(zoom, offset_x, offset_y)`, resize cleanly,
+/// and re-encode as an infinite-looping animated GIF in base64 guaranteed `<= MAX_AVATAR_B64_LEN`.
+pub fn encode_cropped_gif_to_avatar_b64(
+    frames: &[(image::RgbaImage, u32)],
+    zoom: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> anyhow::Result<String> {
+    if frames.is_empty() {
+        anyhow::bail!("GIF has no frames");
+    }
+    let (w, h) = (frames[0].0.width().max(1), frames[0].0.height().max(1));
+    let (x0, y0, crop_side, _, _) = compute_crop_square(w, h, zoom, offset_x, offset_y);
+    let side = (crop_side.round() as u32).clamp(1, w.min(h));
+    let xi = (x0.round() as u32).min(w.saturating_sub(side));
+    let yi = (y0.round() as u32).min(h.saturating_sub(side));
+
+    // Progressive compact targets so even large high-FPS GIFs always fit smoothly within 1 MiB base64.
+    for &(dim, speed, stride) in &[
+        (96u32, 10i32, 1usize),
+        (80, 12, 1),
+        (64, 15, 1),
+        (64, 18, 2),
+        (48, 20, 2),
+        (48, 22, 3),
+    ] {
+        let mut buf = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new_with_speed(&mut buf, speed);
+            enc.set_repeat(image::codecs::gif::Repeat::Infinite)?;
+            let mut i = 0usize;
+            let mut encoded_count = 0usize;
+            while i < frames.len() && encoded_count < 48 {
+                let mut combined_delay: u32 = 0;
+                for k in 0..stride {
+                    if let Some((_, d)) = frames.get(i + k) {
+                        combined_delay = combined_delay.saturating_add((*d).clamp(20, 2000));
+                    }
+                }
+                let (ref src_rgba, _) = frames[i];
+                let dyn_frame = image::DynamicImage::ImageRgba8(src_rgba.clone());
+                let cropped = dyn_frame.crop_imm(xi, yi, side, side);
+                let resized = cropped
+                    .resize_exact(dim, dim, image::imageops::FilterType::Triangle)
+                    .to_rgba8();
+                let delay = image::Delay::from_numer_denom_ms(combined_delay.clamp(20, 2000), 1);
+                enc.encode_frame(image::Frame::from_parts(resized, 0, 0, delay))?;
+                i += stride;
+                encoded_count += 1;
+            }
+        }
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+        if b64.len() <= MAX_AVATAR_B64_LEN {
+            return Ok(b64);
+        }
+    }
+    anyhow::bail!("Animated GIF is still too large after compression (try a shorter GIF)")
+}
+
 /// Crop `img` using exact `(zoom, offset_x, offset_y)`, Lanczos3-resize to 128×128, and JPEG-encode to base64.
 pub fn encode_cropped_image_to_avatar_b64(
     img: &image::DynamicImage,
@@ -785,19 +844,76 @@ fn hash_avatar_key(b64: &str, rounded_square: bool) -> u64 {
     h
 }
 
-/// Decode and GPU-cache a base64 avatar/icon image with smooth anti-aliased circular or rounded-square alpha masking.
+fn apply_avatar_shape_mask(rgba: &mut image::RgbaImage, rounded_square: bool) {
+    let dim = rgba.width().max(1);
+    let half = dim as f32 * 0.5;
+    let corner_r = (dim as f32) * (28.0 / 128.0);
+    for py in 0..rgba.height() {
+        for px in 0..rgba.width() {
+            let dx = (px as f32 + 0.5) - half;
+            let dy = (py as f32 + 0.5) - half;
+            let dist = if rounded_square {
+                let qx = dx.abs() - (half - 1.0 - corner_r);
+                let qy = dy.abs() - (half - 1.0 - corner_r);
+                (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - corner_r
+            } else {
+                dx.hypot(dy) - (half - 1.0)
+            };
+            let mask = (0.75 - dist * 0.65).clamp(0.0, 1.0);
+            let pixel = rgba.get_pixel_mut(px, py);
+            pixel[3] = ((pixel[3] as f32) * mask).round() as u8;
+        }
+    }
+}
+
+enum CachedAvatarTex {
+    Static(TextureHandle),
+    Animated {
+        frames: Vec<(TextureHandle, u64)>,
+        total_ms: u64,
+    },
+}
+
+impl CachedAvatarTex {
+    fn resolve_active(&self, ctx: &egui::Context) -> TextureId {
+        match self {
+            Self::Static(tex) => tex.id(),
+            Self::Animated { frames, total_ms } => {
+                if frames.len() <= 1 || *total_ms == 0 {
+                    return frames[0].0.id();
+                }
+                let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
+                let mut t = now_ms % *total_ms;
+                for (tex, delay) in frames {
+                    if t < *delay {
+                        let wait = (*delay - t).clamp(25, 160);
+                        ctx.request_repaint_after(std::time::Duration::from_millis(wait));
+                        return tex.id();
+                    }
+                    t -= *delay;
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                frames[0].0.id()
+            }
+        }
+    }
+}
+
+/// Decode and GPU-cache a base64 avatar/icon image (static PNG/JPG/WebP OR animated GIF!)
+/// with smooth anti-aliased circular or rounded-square alpha masking.
 pub fn resolve_cached_image_tex(
     ctx: &egui::Context,
     b64: &str,
     rounded_square: bool,
 ) -> Option<TextureId> {
+    use image::AnimationDecoder;
     let trimmed = b64.trim();
     if trimmed.is_empty() {
         return None;
     }
     let key = hash_avatar_key(trimmed, rounded_square);
-    let cache_id = egui::Id::unique("killa_avatar_tex_cache");
-    let cache: Arc<parking_lot::Mutex<HashMap<u64, Option<TextureHandle>>>> =
+    let cache_id = egui::Id::unique("killa_avatar_tex_cache_v2");
+    let cache: Arc<parking_lot::Mutex<HashMap<u64, Option<CachedAvatarTex>>>> =
         ctx.data_mut(|d| {
             d.get_temp_mut_or_insert_with(cache_id, || {
                 Arc::new(parking_lot::Mutex::new(HashMap::new()))
@@ -806,7 +922,7 @@ pub fn resolve_cached_image_tex(
         });
 
     if let Some(entry) = cache.lock().get(&key) {
-        return entry.as_ref().map(|t| t.id());
+        return entry.as_ref().map(|t| t.resolve_active(ctx));
     }
 
     let raw = base64::engine::general_purpose::STANDARD
@@ -814,6 +930,47 @@ pub fn resolve_cached_image_tex(
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
         .ok();
     let tex_opt = raw.and_then(|bytes| {
+        // Detect animated GIF magic header (`GIF87a` or `GIF89a`) and decode all frames!
+        if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+            if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)) {
+                if let Ok(raw_frames) = dec.into_frames().collect_frames() {
+                    if raw_frames.len() > 1 {
+                        let mut gpu_frames = Vec::with_capacity(raw_frames.len().min(60));
+                        let mut total_ms = 0u64;
+                        for (idx, fr) in raw_frames.into_iter().take(60).enumerate() {
+                            let (num, den) = fr.delay().numer_denom_ms();
+                            let delay_ms = (num as u64 / den.max(1) as u64).clamp(30, 2000);
+                            let buf = fr.into_buffer();
+                            let (w, h) = (buf.width(), buf.height());
+                            let side = w.min(h).max(1);
+                            let dyn_f = image::DynamicImage::ImageRgba8(buf);
+                            let cropped =
+                                dyn_f.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+                            let mut rgba = cropped
+                                .resize_exact(96, 96, image::imageops::FilterType::Triangle)
+                                .to_rgba8();
+                            apply_avatar_shape_mask(&mut rgba, rounded_square);
+                            let color_img =
+                                ColorImage::from_rgba_unmultiplied([96, 96], rgba.as_raw());
+                            let tex = ctx.load_texture(
+                                format!("killa_gif_{key:x}_{idx}"),
+                                color_img,
+                                TextureOptions::LINEAR,
+                            );
+                            total_ms += delay_ms;
+                            gpu_frames.push((tex, delay_ms));
+                        }
+                        if !gpu_frames.is_empty() {
+                            return Some(CachedAvatarTex::Animated {
+                                frames: gpu_frames,
+                                total_ms: total_ms.max(50),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         let dyn_img = image::load_from_memory(&bytes).ok()?;
         let (w, h) = (dyn_img.width(), dyn_img.height());
         let side = w.min(h).max(1);
@@ -821,37 +978,18 @@ pub fn resolve_cached_image_tex(
         let mut rgba = cropped
             .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
             .to_rgba8();
-
-        // Smooth anti-aliased alpha mask (circle for user avatars, squircle for server icons).
-        let half = 64.0f32;
-        for py in 0..128u32 {
-            for px in 0..128u32 {
-                let dx = (px as f32 + 0.5) - half;
-                let dy = (py as f32 + 0.5) - half;
-                let dist = if rounded_square {
-                    let r = 28.0f32;
-                    let qx = dx.abs() - (half - 1.0 - r);
-                    let qy = dy.abs() - (half - 1.0 - r);
-                    (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - r
-                } else {
-                    dx.hypot(dy) - (half - 1.0)
-                };
-                let mask = (0.75 - dist * 0.65).clamp(0.0, 1.0);
-                let pixel = rgba.get_pixel_mut(px, py);
-                pixel[3] = ((pixel[3] as f32) * mask).round() as u8;
-            }
-        }
+        apply_avatar_shape_mask(&mut rgba, rounded_square);
         let color_img = ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
-        Some(ctx.load_texture(
+        Some(CachedAvatarTex::Static(ctx.load_texture(
             format!("killa_av_{key:x}"),
             color_img,
             TextureOptions::LINEAR,
-        ))
+        )))
     });
 
-    let id = tex_opt.as_ref().map(|t| t.id());
+    let id = tex_opt.as_ref().map(|t| t.resolve_active(ctx));
     let mut guard = cache.lock();
-    if guard.len() > 256 {
+    if guard.len() > 160 {
         guard.clear();
     }
     guard.insert(key, tex_opt);

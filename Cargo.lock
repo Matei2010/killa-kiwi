@@ -1412,6 +1412,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "egui_glow",
+ "glow",
  "glutin",
  "glutin-winit",
  "image",
@@ -2514,7 +2515,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "killa-android-core"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2532,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "killa-bench"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2549,7 +2550,7 @@ dependencies = [
 
 [[package]]
 name = "killa-client"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2584,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "killa-media"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2604,7 +2605,7 @@ dependencies = [
 
 [[package]]
 name = "killa-protocol"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2619,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "killa-server"
-version = "0.12.1"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

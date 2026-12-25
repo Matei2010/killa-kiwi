@@ -61,8 +61,8 @@ pub struct ActivityInfo {
     pub spotify_playing: bool,
 }
 
-/// Maximum allowed base64 length for a user profile picture or server icon (~96 KiB base64 ≈ 72 KiB image).
-pub const MAX_AVATAR_B64_LEN: usize = 96 * 1024;
+/// Maximum allowed base64 length for a user profile picture or server icon (~1 MiB base64 ≈ 768 KiB static/animated GIF).
+pub const MAX_AVATAR_B64_LEN: usize = 1024 * 1024;
 
 /// Selectable cosmetic frame / decoration rendered around a user's avatar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

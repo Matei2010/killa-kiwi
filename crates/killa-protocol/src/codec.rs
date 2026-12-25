@@ -213,6 +213,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_encode_quality() -> u8 {
+    72
+}
+
 /// Sender-side video encoding & capture configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -231,6 +235,15 @@ pub struct VideoSenderConfig {
     /// Target FPS (15–30) used whenever a stream is relayed via the VPS server at 480p.
     #[serde(default = "default_server_relay_fps")]
     pub server_relay_fps: u32,
+    /// Dynamically lowers bitrate on network lag / viewer drops and smoothly recovers when stable.
+    #[serde(default = "default_true")]
+    pub adaptive_bitrate: bool,
+    /// Aggressive low-latency lossy compression mode (speed-biased VBR/QP for smooth 120 FPS on tight uploads).
+    #[serde(default)]
+    pub lossy_encoding: bool,
+    /// Lossy encoding quality target (15 = ultra-lossy data saver, 72 = balanced, 95 = crisp).
+    #[serde(default = "default_encode_quality")]
+    pub encode_quality: u8,
 }
 
 impl Default for VideoSenderConfig {
@@ -248,6 +261,9 @@ impl Default for VideoSenderConfig {
             app_audio_bitrate_kbps: 160,
             active_backend: "Auto".to_string(),
             server_relay_fps: SERVER_RELAY_DEFAULT_FPS,
+            adaptive_bitrate: true,
+            lossy_encoding: false,
+            encode_quality: default_encode_quality(),
         }
     }
 }
@@ -260,6 +276,7 @@ impl VideoSenderConfig {
         self.bitrate_kbps = self.bitrate_kbps.clamp(1_000, 80_000);
         self.app_audio_bitrate_kbps = self.app_audio_bitrate_kbps.clamp(64, 510);
         self.server_relay_fps = self.server_relay_fps.clamp(SERVER_RELAY_MIN_FPS, SERVER_RELAY_MAX_FPS);
+        self.encode_quality = self.encode_quality.clamp(15, 100);
     }
 }
 

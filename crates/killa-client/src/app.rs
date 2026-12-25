@@ -92,6 +92,10 @@ pub struct ImageCropState {
     pub target: CropTarget,
     pub image: image::DynamicImage,
     pub preview_tex: Option<TextureHandle>,
+    /// Populated when cropping an animated GIF: `(rgba_frame, delay_ms)` for every animation frame.
+    pub gif_frames: Vec<(image::RgbaImage, u32)>,
+    pub gif_preview_texs: Vec<(TextureHandle, u64)>,
+    pub gif_total_ms: u64,
     pub zoom: f32,
     pub offset_x: f32,
     pub offset_y: f32,
@@ -149,6 +153,8 @@ struct ClientPrefs {
     selected_monitor_idx: usize,
     e2ee_enabled: bool,
     show_telemetry_hud: bool,
+    /// False (default) = OpenGL (Glow) Anti-Flicker renderer; True = DirectX 12 (wgpu).
+    use_wgpu_renderer: bool,
     peer_audio_rx_by_name: HashMap<String, AudioReceiverConfig>,
     peer_video_rx_by_name: HashMap<String, VideoReceiverConfig>,
 }
@@ -186,6 +192,7 @@ impl Default for ClientPrefs {
             selected_monitor_idx: 0,
             e2ee_enabled: true,
             show_telemetry_hud: false,
+            use_wgpu_renderer: false,
             peer_audio_rx_by_name: HashMap::new(),
             peer_video_rx_by_name: HashMap::new(),
         }
@@ -264,6 +271,11 @@ fn write_prefs_atomic(primary: &std::path::Path, prefs: &ClientPrefs) -> std::io
 
 fn load_prefs() -> Option<ClientPrefs> {
     load_prefs_from_path(&prefs_path())
+}
+
+/// Lightweight startup helper used by `main.rs` before initializing `eframe`.
+pub fn read_saved_use_wgpu_pref() -> bool {
+    load_prefs().map(|p| p.use_wgpu_renderer).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -386,6 +398,7 @@ pub struct KillaApp {
     pub focused_stream: Option<UserId>,
     pub pip_streams: Vec<UserId>,
     pub show_telemetry_hud: bool,
+    pub use_wgpu_renderer: bool,
     pub rtt_ms: f32,
     pub server_stats: ServerStats,
     pub fps_history: VecDeque<f32>,
@@ -600,6 +613,10 @@ impl KillaApp {
             .as_ref()
             .map(|p| p.show_telemetry_hud)
             .unwrap_or(false);
+        let use_wgpu_renderer = saved
+            .as_ref()
+            .map(|p| p.use_wgpu_renderer)
+            .unwrap_or(false);
         let peer_audio_rx_by_name = saved
             .as_ref()
             .map(|p| p.peer_audio_rx_by_name.clone())
@@ -762,6 +779,7 @@ impl KillaApp {
             focused_stream: None,
             pip_streams: Vec::new(),
             show_telemetry_hud,
+            use_wgpu_renderer,
             rtt_ms: 0.0,
             server_stats: ServerStats::default(),
             fps_history: VecDeque::with_capacity(60),
@@ -843,6 +861,9 @@ impl KillaApp {
                         target: CropTarget::MyAvatar,
                         image: image::DynamicImage::ImageRgb8(buf),
                         preview_tex: None,
+                        gif_frames: Vec::new(),
+                        gif_preview_texs: Vec::new(),
+                        gif_total_ms: 0,
                         zoom: 1.45,
                         offset_x: 24.0,
                         offset_y: -12.0,
@@ -1058,6 +1079,7 @@ impl KillaApp {
             selected_monitor_idx: self.selected_monitor_idx,
             e2ee_enabled: self.e2ee_enabled,
             show_telemetry_hud: self.show_telemetry_hud,
+            use_wgpu_renderer: self.use_wgpu_renderer,
             peer_audio_rx_by_name: self.peer_audio_rx_by_name.clone(),
             peer_video_rx_by_name: self.peer_video_rx_by_name.clone(),
         };
@@ -1069,6 +1091,17 @@ impl KillaApp {
     pub fn install_update_and_restart(&mut self, rel: crate::updater::ReleaseInfo) {
         self.save_prefs();
         self.updater.install_and_restart(rel);
+    }
+
+    pub fn restart_app(&mut self) {
+        self.save_prefs();
+        if let Ok(cur) = std::env::current_exe() {
+            let args: Vec<String> = std::env::args().skip(1).collect();
+            if std::process::Command::new(&cur).args(args).spawn().is_ok() {
+                std::process::exit(0);
+            }
+        }
+        self.push_toast("Saved! Close and reopen Killa Kiwi to apply renderer.");
     }
 
     pub fn palette(&self) -> KillaPalette {
@@ -1174,6 +1207,65 @@ impl KillaApp {
     }
 
     pub fn open_crop_modal_from_path(&mut self, target: CropTarget, path: &std::path::Path) {
+        use image::AnimationDecoder;
+        // Detect animated GIFs so users can interactively crop & zoom animated GIF avatars & server icons!
+        if let Ok(bytes) = std::fs::read(path) {
+            if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+                if let Ok(dec) =
+                    image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes))
+                {
+                    if let Ok(raw_frames) = dec.into_frames().collect_frames() {
+                        if raw_frames.len() > 1 {
+                            // Downsample frame count gently if a GIF has >48 frames while keeping exact timing!
+                            let step = ((raw_frames.len() + 47) / 48).max(1);
+                            let mut frames = Vec::new();
+                            let mut idx = 0usize;
+                            while idx < raw_frames.len() && frames.len() < 48 {
+                                let mut delay_sum = 0u32;
+                                for k in 0..step {
+                                    if let Some(f) = raw_frames.get(idx + k) {
+                                        let (n, d) = f.delay().numer_denom_ms();
+                                        delay_sum = delay_sum
+                                            .saturating_add((n / d.max(1)).clamp(20, 2000));
+                                    }
+                                }
+                                let rgba = raw_frames[idx].buffer().clone();
+                                let capped_rgba = if rgba.width() > 640 || rgba.height() > 640 {
+                                    image::DynamicImage::ImageRgba8(rgba)
+                                        .resize(
+                                            640,
+                                            640,
+                                            image::imageops::FilterType::Triangle,
+                                        )
+                                        .to_rgba8()
+                                } else {
+                                    rgba
+                                };
+                                frames.push((capped_rgba, delay_sum.clamp(25, 2000)));
+                                idx += step;
+                            }
+                            if frames.len() > 1 {
+                                let first_img =
+                                    image::DynamicImage::ImageRgba8(frames[0].0.clone());
+                                self.crop_modal = Some(ImageCropState {
+                                    target,
+                                    image: first_img,
+                                    preview_tex: None,
+                                    gif_frames: frames,
+                                    gif_preview_texs: Vec::new(),
+                                    gif_total_ms: 0,
+                                    zoom: 1.0,
+                                    offset_x: 0.0,
+                                    offset_y: 0.0,
+                                });
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         match image::open(path) {
             Ok(img) => {
                 // Keep reasonable max dimension for smooth real-time preview while preserving crisp crop quality.
@@ -1186,6 +1278,9 @@ impl KillaApp {
                     target,
                     image: capped,
                     preview_tex: None,
+                    gif_frames: Vec::new(),
+                    gif_preview_texs: Vec::new(),
+                    gif_total_ms: 0,
                     zoom: 1.0,
                     offset_x: 0.0,
                     offset_y: 0.0,
@@ -1728,6 +1823,13 @@ impl KillaApp {
     }
 
     pub fn join_voice_channel(&mut self, channel_id: ChannelId) {
+        if self.my_voice_channel != Some(channel_id) {
+            self.media.clear_all_remote_streams(self.my_user_id);
+            let my_id = self.my_user_id;
+            self.video_textures.retain(|&uid, _| Some(uid) == my_id);
+            self.focused_stream = None;
+            self.pip_streams.clear();
+        }
         self.my_voice_channel = Some(channel_id);
         self.active_tab = AppTab::Stage;
         self.sync_media_runtime();
@@ -1743,6 +1845,10 @@ impl KillaApp {
             self.toggle_streaming();
         }
         self.my_voice_channel = None;
+        self.media.clear_all_remote_streams(None);
+        self.video_textures.clear();
+        self.focused_stream = None;
+        self.pip_streams.clear();
         self.sync_media_runtime();
         self.media.play_builtin_sfx("builtin:leave");
         if let Some(net) = &self.net {
@@ -2122,6 +2228,7 @@ impl KillaApp {
                 }
                 NetEvent::RttMs(rtt) => {
                     self.rtt_ms = rtt;
+                    self.media.report_rtt_ms(rtt);
                 }
                 NetEvent::Toast(t) => self.push_toast(t),
                 NetEvent::Datagram(_) => {}
@@ -2499,15 +2606,23 @@ impl KillaApp {
                 self.pip_streams.retain(|&id| id != user_id);
             }
             ServerMsg::UserUpdated(u) => {
-                if u.streaming.is_some()
-                    && Some(u.id) != self.my_user_id
-                    && !self.video_textures.contains_key(&u.id)
-                {
-                    if let Some(net) = &self.net {
-                        net.send_ctrl(ClientMsg::RequestKeyframe {
-                            target_user_id: u.id,
-                            low_layer: false,
-                        });
+                let in_same_voice = self.my_voice_channel.is_some()
+                    && u.voice_channel == self.my_voice_channel;
+                if Some(u.id) != self.my_user_id {
+                    if u.streaming.is_none() || !in_same_voice {
+                        self.media.clear_peer(u.id);
+                        self.video_textures.remove(&u.id);
+                        self.pip_streams.retain(|&id| id != u.id);
+                        if self.focused_stream == Some(u.id) {
+                            self.focused_stream = None;
+                        }
+                    } else if !self.video_textures.contains_key(&u.id) {
+                        if let Some(net) = &self.net {
+                            net.send_ctrl(ClientMsg::RequestKeyframe {
+                                target_user_id: u.id,
+                                low_layer: false,
+                            });
+                        }
                     }
                 }
                 if let Some(existing) = self.users.iter_mut().find(|x| x.id == u.id) {
@@ -2628,11 +2743,11 @@ impl eframe::App for KillaApp {
         let ctx = ui.ctx().clone();
         self.poll_network_and_media();
 
-        // Keep rendering fluidly at high refresh rate while streaming/in voice.
+        // Keep rendering fluidly at high refresh rate while streaming/in voice, calm idle otherwise.
         if self.is_streaming || !self.media.latest_frames.read().is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(8));
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
         // Push-to-talk key check (V key while held).
@@ -2733,8 +2848,27 @@ impl eframe::App for KillaApp {
                         let src_w = crop.image.width().max(1);
                         let src_h = crop.image.height().max(1);
 
-                        // Lazily upload preview texture to GPU once.
-                        if crop.preview_tex.is_none() {
+                        // Lazily upload preview texture(s) to GPU once (animates live for GIFs!).
+                        if !crop.gif_frames.is_empty() {
+                            if crop.gif_preview_texs.is_empty() {
+                                let mut total = 0u64;
+                                for (idx, (rgba, delay_ms)) in crop.gif_frames.iter().enumerate() {
+                                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                        [rgba.width() as usize, rgba.height() as usize],
+                                        rgba.as_raw(),
+                                    );
+                                    let tex = ctx.load_texture(
+                                        format!("killa_crop_gif_prev_{idx}"),
+                                        ci,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    let d = (*delay_ms as u64).clamp(25, 2000);
+                                    total += d;
+                                    crop.gif_preview_texs.push((tex, d));
+                                }
+                                crop.gif_total_ms = total.max(50);
+                            }
+                        } else if crop.preview_tex.is_none() {
                             let rgba = crop.image.to_rgba8();
                             let color_img = egui::ColorImage::from_rgba_unmultiplied(
                                 [src_w as usize, src_h as usize],
@@ -2747,11 +2881,15 @@ impl eframe::App for KillaApp {
                             ));
                         }
 
-                        ui.label(
-                            RichText::new("Drag to reposition · Scroll wheel or slider to zoom")
-                                .size(11.5)
-                                .color(pal.text_dim),
-                        );
+                        let hint = if !crop.gif_frames.is_empty() {
+                            format!(
+                                "Animated GIF ({} frames) · Drag to reposition · Scroll or slider to zoom",
+                                crop.gif_frames.len()
+                            )
+                        } else {
+                            "Drag to reposition · Scroll wheel or slider to zoom".to_string()
+                        };
+                        ui.label(RichText::new(hint).size(11.5).color(pal.text_dim));
                         ui.add_space(10.0);
 
                         // Interactive 296×296 crop canvas
@@ -2807,7 +2945,22 @@ impl eframe::App for KillaApp {
 
                             let p = ui.painter();
                             p.rect_filled(rect, CornerRadius::same(12), pal.bg);
-                            if let Some(tex) = &crop.preview_tex {
+                            if !crop.gif_preview_texs.is_empty() && crop.gif_total_ms > 0 {
+                                let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64;
+                                let mut t = now_ms % crop.gif_total_ms;
+                                let mut active_id = crop.gif_preview_texs[0].0.id();
+                                for (tex, d) in &crop.gif_preview_texs {
+                                    if t < *d {
+                                        active_id = tex.id();
+                                        ctx.request_repaint_after(
+                                            std::time::Duration::from_millis((*d - t).clamp(25, 160)),
+                                        );
+                                        break;
+                                    }
+                                    t -= *d;
+                                }
+                                p.image(active_id, rect, uv, egui::Color32::WHITE);
+                            } else if let Some(tex) = &crop.preview_tex {
                                 p.image(tex.id(), rect, uv, egui::Color32::WHITE);
                             }
 
@@ -2917,12 +3070,22 @@ impl eframe::App for KillaApp {
                 self.crop_modal = None;
             } else if action_apply {
                 if let Some(crop) = self.crop_modal.take() {
-                    match crate::theme::encode_cropped_image_to_avatar_b64(
-                        &crop.image,
-                        crop.zoom,
-                        crop.offset_x,
-                        crop.offset_y,
-                    ) {
+                    let res = if crop.gif_frames.len() > 1 {
+                        crate::theme::encode_cropped_gif_to_avatar_b64(
+                            &crop.gif_frames,
+                            crop.zoom,
+                            crop.offset_x,
+                            crop.offset_y,
+                        )
+                    } else {
+                        crate::theme::encode_cropped_image_to_avatar_b64(
+                            &crop.image,
+                            crop.zoom,
+                            crop.offset_x,
+                            crop.offset_y,
+                        )
+                    };
+                    match res {
                         Ok(b64) => self.apply_cropped_image(crop.target, b64),
                         Err(e) => self.push_toast(format!("Crop failed: {e}")),
                     }
@@ -3368,7 +3531,7 @@ impl eframe::App for KillaApp {
         }
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_prefs();
     }
 }

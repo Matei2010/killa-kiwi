@@ -11,16 +11,35 @@ use anyhow::{anyhow, Result};
 /// - `[10..]`  LZ4-compressed RGBA (keyframe) or XOR-delta RGBA (interframe)
 pub struct KillaRawEncoder {
     prev_rgba: Vec<u8>,
+    quant_buf: Vec<u8>,
     width: usize,
     height: usize,
+    /// 0 = lossless, 1..=4 = lossy bit-shift color quantization for huge LZ4 compression gains.
+    lossy_shift: u8,
 }
 
 impl KillaRawEncoder {
     pub fn new(width: usize, height: usize) -> Self {
         Self {
             prev_rgba: Vec::new(),
+            quant_buf: Vec::new(),
             width,
             height,
+            lossy_shift: 0,
+        }
+    }
+
+    pub fn set_lossy_quality(&mut self, lossy: bool, quality: u8) {
+        if !lossy {
+            self.lossy_shift = 0;
+        } else {
+            // quality 15..100 -> shift 4 (heavy lossy) down to 1 (light lossy)
+            self.lossy_shift = match quality {
+                0..=35 => 4,
+                36..=55 => 3,
+                56..=75 => 2,
+                _ => 1,
+            };
         }
     }
 
@@ -31,18 +50,29 @@ impl KillaRawEncoder {
         let len = width * height * 4;
         let is_key = force_key || self.prev_rgba.len() != len || self.width != width || self.height != height;
 
+        let src: &[u8] = if self.lossy_shift > 0 {
+            let mask = !((1u8 << self.lossy_shift) - 1);
+            self.quant_buf.resize(len, 255);
+            for (d, &s) in self.quant_buf.iter_mut().zip(&rgba[..len]) {
+                *d = s & mask;
+            }
+            &self.quant_buf
+        } else {
+            &rgba[..len]
+        };
+
         let compressed = if is_key {
-            lz4_flex::compress_prepend_size(&rgba[..len])
+            lz4_flex::compress_prepend_size(src)
         } else {
             let mut delta = vec![0u8; len];
             for i in 0..len {
-                delta[i] = rgba[i].wrapping_sub(self.prev_rgba[i]);
+                delta[i] = src[i].wrapping_sub(self.prev_rgba[i]);
             }
             lz4_flex::compress_prepend_size(&delta)
         };
 
         self.prev_rgba.resize(len, 0);
-        self.prev_rgba.copy_from_slice(&rgba[..len]);
+        self.prev_rgba.copy_from_slice(src);
         self.width = width;
         self.height = height;
 

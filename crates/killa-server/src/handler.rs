@@ -935,7 +935,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             if let Some(av) = &avatar_b64 {
                 if av.len() > MAX_AVATAR_B64_LEN {
                     peer.send_ctrl(ServerMsg::Error {
-                        message: "Profile picture exceeds maximum allowed size (96 KB).".into(),
+                        message: "Profile picture exceeds maximum allowed size (1 MB).".into(),
                     });
                     return;
                 }
@@ -975,7 +975,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             if let Some(ref data) = cleaned {
                 if data.len() > MAX_AVATAR_B64_LEN {
                     peer.send_ctrl(ServerMsg::Error {
-                        message: "Server picture exceeds maximum allowed size (96 KB).".into(),
+                        message: "Server picture exceeds maximum allowed size (1 MB).".into(),
                     });
                     return;
                 }

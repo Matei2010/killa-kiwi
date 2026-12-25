@@ -89,6 +89,8 @@ pub struct StreamSessionStats {
     pub active_codec: VideoCodec,
     pub sent_fps: f32,
     pub sent_kbps: u32,
+    pub abr_target_kbps: u32,
+    pub abr_ceiling_kbps: u32,
     #[allow(dead_code)]
     pub replay_secs: f32,
     #[allow(dead_code)]
@@ -140,6 +142,10 @@ pub struct MediaRuntimeState {
     pub replay_enabled: AtomicBool,
     pub replay_bg_active: AtomicBool,
     pub clip_record_mic: AtomicBool,
+    /// Live QUIC RTT in tenths of a millisecond (fed into video ABR controller).
+    pub live_rtt_tenths_ms: AtomicU32,
+    /// Counts viewer keyframe/drop requests so ABR can back off smoothly on packet loss.
+    pub viewer_nack_count: AtomicU32,
     pub room_cipher: RwLock<Option<RoomCipher>>,
     pub outgoing_dgram_tx: RwLock<Option<tokio::sync::mpsc::UnboundedSender<Bytes>>>,
 }
@@ -155,6 +161,8 @@ impl Default for MediaRuntimeState {
             replay_enabled: AtomicBool::new(true),
             replay_bg_active: AtomicBool::new(false),
             clip_record_mic: AtomicBool::new(true),
+            live_rtt_tenths_ms: AtomicU32::new(0),
+            viewer_nack_count: AtomicU32::new(0),
             room_cipher: RwLock::new(None),
             outgoing_dgram_tx: RwLock::new(None),
         }
@@ -408,6 +416,9 @@ impl MediaBridge {
                                 }
                             }
                             PacketKind::AppStreamAudio => {
+                                if !rt.in_voice.load(Ordering::Relaxed) {
+                                    continue;
+                                }
                                 rx_audio_pkts += 1;
                                 if let Some(a) = audio_arc.read().as_ref() {
                                     a.push_incoming(IncomingAudioPacket {
@@ -420,6 +431,9 @@ impl MediaBridge {
                             }
                             PacketKind::SoundboardAudio => {}
                             PacketKind::VideoFragment => {
+                                if !rt.in_voice.load(Ordering::Relaxed) {
+                                    continue;
+                                }
                                 rx_video_pkts += 1;
                                 let sender_id = header.sender_id;
                                 {
@@ -634,6 +648,8 @@ impl MediaBridge {
                 active_codec: VideoCodec::Auto,
                 sent_fps: 0.0,
                 sent_kbps: 0,
+                abr_target_kbps: 0,
+                abr_ceiling_kbps: 0,
                 replay_secs: 0.0,
                 replay_frames: 0,
             })),
@@ -789,8 +805,23 @@ impl MediaBridge {
         }
     }
 
+    pub fn report_rtt_ms(&self, rtt_ms: f32) {
+        let tenths = (rtt_ms.max(0.0) * 10.0).round() as u32;
+        self.runtime
+            .live_rtt_tenths_ms
+            .store(tenths, Ordering::Relaxed);
+    }
+
     pub fn request_keyframe_send(&self) {
         self.force_keyframe.store(true, Ordering::Relaxed);
+        self.runtime
+            .viewer_nack_count
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn abr_status(&self) -> (u32, u32) {
+        let s = self.stream_stats.read();
+        (s.abr_target_kbps, s.abr_ceiling_kbps)
     }
 
     pub fn stream_stats(&self) -> (String, f32, u32, f32, usize) {
@@ -1036,26 +1067,32 @@ impl MediaBridge {
             cfg.fps,
             cfg.bitrate_kbps,
         );
+        hd_encoder.set_lossy_quality(cfg.lossy_encoding, cfg.encode_quality);
         let active_codec = hd_encoder.codec();
         let active_backend = hd_encoder.backend_name().to_string();
         let mut low_encoder = if cfg.simulcast_low {
-            Some(create_encoder(
+            let mut le = create_encoder(
                 active_codec,
                 &self.hw_caps,
                 SERVER_RELAY_MAX_WIDTH,
                 SERVER_RELAY_MAX_HEIGHT,
                 30,
                 SERVER_RELAY_BITRATE_KBPS,
-            ))
+            );
+            le.set_lossy_quality(true, cfg.encode_quality.min(60));
+            Some(le)
         } else {
             None
         };
         tracing::info!(
-            "VIDEO TX starting: my_id={my_id} {}x{}@{} ({} kbps) simulcast_low={} codec={active_codec:?} backend='{active_backend}'",
+            "VIDEO TX starting: my_id={my_id} {}x{}@{} ({} kbps, abr={}, lossy={} q={}) simulcast_low={} codec={active_codec:?} backend='{active_backend}'",
             cfg.width,
             cfg.height,
             cfg.fps,
             cfg.bitrate_kbps,
+            cfg.adaptive_bitrate,
+            cfg.lossy_encoding,
+            cfg.encode_quality,
             cfg.simulcast_low,
         );
 
@@ -1064,11 +1101,26 @@ impl MediaBridge {
             rb.clear();
             rb.set_dimensions(cfg.width, cfg.height);
         }
+        let initial_bitrate_kbps = if cfg.lossy_encoding {
+            // Lossy mode starts slightly leaner while letting ABR scale up to ceiling if clear.
+            let q_scale = (0.45 + 0.55 * (cfg.encode_quality.clamp(15, 100) as f32 / 100.0)).clamp(0.45, 1.0);
+            ((cfg.bitrate_kbps as f32 * q_scale).round() as u32).max(800)
+        } else {
+            cfg.bitrate_kbps
+        };
+        hd_encoder.set_bitrate_kbps(initial_bitrate_kbps);
+        self.runtime.viewer_nack_count.store(0, Ordering::Relaxed);
         {
             let mut st = self.stream_stats.write();
             st.active_backend = active_backend.clone();
             st.active_codec = active_codec;
+            st.abr_target_kbps = initial_bitrate_kbps;
+            st.abr_ceiling_kbps = cfg.bitrate_kbps;
         }
+
+        let abr_enabled = cfg.adaptive_bitrate;
+        let abr_ceiling_kbps = cfg.bitrate_kbps.clamp(1_000, 80_000);
+        let abr_floor_kbps = (abr_ceiling_kbps / 4).max(800);
 
         let dgram_tx = self
             .runtime
@@ -1103,6 +1155,11 @@ impl MediaBridge {
                 let mut tx_hd_pkts: u64 = 0;
                 let mut tx_low_pkts: u64 = 0;
                 let mut tx_frags_sent: u64 = 0;
+                // Real-time Adaptive Bitrate (ABR) controller state:
+                let mut abr_cur_kbps = initial_bitrate_kbps;
+                let mut abr_baseline_rtt = 0.0f32;
+                let mut abr_last_eval = Instant::now();
+                let mut abr_stable_since = Instant::now();
 
                 while !enc_stop.load(Ordering::Relaxed) {
                     let Ok(frame) = cap_rx.recv_timeout(Duration::from_millis(20)) else {
@@ -1258,12 +1315,55 @@ impl MediaBridge {
                         win_bytes = 0;
                     }
 
+                    // Real-time Adaptive Bitrate (ABR) evaluation every 1.5s based on QUIC RTT spikes & viewer drops.
+                    if abr_enabled && abr_last_eval.elapsed() >= Duration::from_millis(1500) {
+                        abr_last_eval = Instant::now();
+                        let cur_rtt = replay_rt.live_rtt_tenths_ms.load(Ordering::Relaxed) as f32 / 10.0;
+                        let nacks = replay_rt.viewer_nack_count.swap(0, Ordering::Relaxed);
+                        if cur_rtt > 1.0 {
+                            if abr_baseline_rtt <= 1.0 || cur_rtt < abr_baseline_rtt {
+                                abr_baseline_rtt = cur_rtt;
+                            } else {
+                                // Slowly track legitimate baseline drift.
+                                abr_baseline_rtt = abr_baseline_rtt * 0.96 + cur_rtt * 0.04;
+                            }
+                        }
+                        let rtt_congested = abr_baseline_rtt > 1.0
+                            && cur_rtt > (abr_baseline_rtt * 1.65 + 25.0);
+                        let next_kbps = if rtt_congested || nacks >= 3 {
+                            abr_stable_since = Instant::now();
+                            ((abr_cur_kbps as f32 * 0.75).round() as u32).max(abr_floor_kbps)
+                        } else if abr_cur_kbps < abr_ceiling_kbps
+                            && abr_stable_since.elapsed() >= Duration::from_secs(3)
+                            && nacks == 0
+                            && (abr_baseline_rtt <= 1.0 || cur_rtt < abr_baseline_rtt * 1.25 + 12.0)
+                        {
+                            ((abr_cur_kbps as f32 * 1.12).round() as u32).min(abr_ceiling_kbps)
+                        } else {
+                            abr_cur_kbps
+                        };
+                        if next_kbps != abr_cur_kbps {
+                            tracing::info!(
+                                "VIDEO ABR adjust: {} -> {} kbps (rtt={:.1}ms base={:.1}ms nacks={nacks})",
+                                abr_cur_kbps,
+                                next_kbps,
+                                cur_rtt,
+                                abr_baseline_rtt
+                            );
+                            abr_cur_kbps = next_kbps;
+                            hd_encoder.set_bitrate_kbps(abr_cur_kbps);
+                            stats_arc.write().abr_target_kbps = abr_cur_kbps;
+                        }
+                    }
+
                     if tx_log_at.elapsed() >= Duration::from_secs(2) {
                         let s = stats_arc.read();
                         tracing::info!(
-                            "VIDEO TX stats: cap_in={tx_cap_frames} hd_pkts={tx_hd_pkts} low_pkts={tx_low_pkts} frags={tx_frags_sent} fps={:.1} kbps={} backend='{}'",
+                            "VIDEO TX stats: cap_in={tx_cap_frames} hd_pkts={tx_hd_pkts} low_pkts={tx_low_pkts} frags={tx_frags_sent} fps={:.1} kbps={} abr={}/{} backend='{}'",
                             s.sent_fps,
                             s.sent_kbps,
+                            s.abr_target_kbps,
+                            s.abr_ceiling_kbps,
                             s.active_backend
                         );
                         tx_log_at = Instant::now();
@@ -1409,9 +1509,27 @@ impl MediaBridge {
         if let Some(ca) = self.clip_audio_capture.take() {
             ca.stop();
         }
-        self.stream_stats.write().active_backend = "Idle".into();
-        self.stream_stats.write().sent_fps = 0.0;
-        self.stream_stats.write().sent_kbps = 0;
+        {
+            let mut st = self.stream_stats.write();
+            st.active_backend = "Idle".into();
+            st.sent_fps = 0.0;
+            st.sent_kbps = 0;
+            st.abr_target_kbps = 0;
+            st.abr_ceiling_kbps = 0;
+        }
+    }
+
+    /// Clear all remote peer video decoders/frames (called when leaving or switching voice channels!).
+    pub fn clear_all_remote_streams(&self, my_id: Option<UserId>) {
+        self.decoders
+            .lock()
+            .retain(|&uid, _| Some(uid) == my_id);
+        self.latest_frames
+            .write()
+            .retain(|&uid, _| Some(uid) == my_id);
+        self.peer_video_debug
+            .write()
+            .retain(|&uid, _| Some(uid) == my_id);
     }
 
     pub fn save_replay_clip(&self) -> Result<(PathBuf, usize)> {

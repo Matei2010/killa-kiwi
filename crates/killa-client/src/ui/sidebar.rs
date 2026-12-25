@@ -14,7 +14,11 @@ const SPOTIFY_GREEN: Color32 = Color32::from_rgb(29, 185, 84);
 /// Modern 60px vertical navigation rail on the far left of the workspace.
 pub fn show_nav_rail(app: &mut KillaApp, ui: &mut egui::Ui) {
     let pal = app.palette();
-    let anyone_live = app.users.iter().any(|u| u.streaming.is_some());
+    let anyone_live = app.my_voice_channel.is_some()
+        && app
+            .users
+            .iter()
+            .any(|u| u.streaming.is_some() && u.voice_channel == app.my_voice_channel);
     let upd_state = app.updater.state();
 
     ui.vertical_centered(|ui| {

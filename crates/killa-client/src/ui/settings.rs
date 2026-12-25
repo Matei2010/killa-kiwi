@@ -803,6 +803,66 @@ fn show_video_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         video_changed |= toggle_row(
             ui,
+            "Adaptive Bitrate (ABR)",
+            Some("Automatically lowers bitrate on lag or packet loss and smoothly ramps back up"),
+            &mut app.video_sender.adaptive_bitrate,
+            &pal,
+        );
+        if app.is_streaming && app.video_sender.adaptive_bitrate {
+            let (abr_cur, abr_ceil) = app.media.abr_status();
+            if abr_ceil > 0 {
+                pill_badge(
+                    ui,
+                    &format!("ABR Target: {} / {} kbps", abr_cur, abr_ceil),
+                    pal.accent_soft,
+                    pal.accent,
+                );
+            }
+        }
+        video_changed |= toggle_row(
+            ui,
+            "Lossy Encoding Mode",
+            Some("Higher compression & speed-biased QP for smooth 120 FPS on slower uploads"),
+            &mut app.video_sender.lossy_encoding,
+            &pal,
+        );
+        if app.video_sender.lossy_encoding {
+            video_changed |= ui
+                .add(
+                    egui::Slider::new(&mut app.video_sender.encode_quality, 15..=100)
+                        .suffix("%")
+                        .text("Lossy Quality (lower = smaller packets)"),
+                )
+                .changed();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Lossy Presets").size(11.0).color(pal.text_dim));
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for (q, lbl) in [
+                            (40u8, "Ultra Lossy"),
+                            (60, "Lossy"),
+                            (75, "Balanced"),
+                            (90, "Crisp"),
+                        ] {
+                            if segmented_button(
+                                ui,
+                                lbl,
+                                app.video_sender.encode_quality == q,
+                                &pal,
+                            )
+                            .clicked()
+                            {
+                                app.video_sender.encode_quality = q;
+                                video_changed = true;
+                            }
+                        }
+                    });
+                });
+            });
+        }
+        video_changed |= toggle_row(
+            ui,
             "Temporal Layering",
             Some("Lets viewers cap 120→60→30 FPS with zero transcode"),
             &mut app.video_sender.temporal_layers,
@@ -1670,7 +1730,7 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     section_card(
         ui,
         "Profile & Icon Cosmetics",
-        Some("Upload a croppable profile picture and choose an avatar frame — synced across Desktop and Android."),
+        Some("Upload a croppable photo or animated GIF and choose an avatar frame — synced across Desktop and Android."),
         &pal,
         |ui| {
             ui.horizontal(|ui| {
@@ -2133,6 +2193,58 @@ fn show_security_theme(app: &mut KillaApp, ui: &mut egui::Ui) {
     if act_changed {
         app.save_prefs();
         app.push_presence_if_needed(true);
+    }
+
+    ui.add_space(10.0);
+    // Display Renderer (Anti-Flicker OpenGL vs DirectX 12)
+    let mut renderer_changed = false;
+    let mut restart_now = false;
+    section_card(
+        ui,
+        "Display Renderer (Anti-Flicker)",
+        Some("OpenGL eliminates Windows 11 / NVIDIA G-Sync & MPO mouse-move screen flickering."),
+        &pal,
+        |ui| {
+            ui.horizontal_wrapped(|ui| {
+                segmented_pill_frame(&pal).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if segmented_button(
+                            ui,
+                            "OpenGL (Anti-Flicker · Recommended)",
+                            !app.use_wgpu_renderer,
+                            &pal,
+                        )
+                        .clicked()
+                        {
+                            app.use_wgpu_renderer = false;
+                            renderer_changed = true;
+                        }
+                        if segmented_button(
+                            ui,
+                            "DirectX 12 (wgpu)",
+                            app.use_wgpu_renderer,
+                            &pal,
+                        )
+                        .clicked()
+                        {
+                            app.use_wgpu_renderer = true;
+                            renderer_changed = true;
+                        }
+                    });
+                });
+                if ui.small_button("Restart App to Apply").clicked() {
+                    restart_now = true;
+                }
+            });
+        },
+    );
+    if renderer_changed {
+        app.save_prefs();
+        app.push_toast("Renderer preference saved — click Restart App to Apply.");
+    }
+    if restart_now {
+        app.restart_app();
     }
 
     ui.add_space(10.0);

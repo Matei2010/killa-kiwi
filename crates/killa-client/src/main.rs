@@ -67,6 +67,14 @@ struct Args {
     /// Probe GitHub Releases API, redirect fallback, and asset download header (PE MZ), then exit.
     #[arg(long)]
     check_update: bool,
+
+    /// Force DirectX 12 / wgpu UI renderer instead of the default OpenGL anti-flicker renderer.
+    #[arg(long)]
+    dx12: bool,
+
+    /// Force OpenGL (Glow) anti-flicker UI renderer.
+    #[arg(long)]
+    gl: bool,
 }
 
 struct TeeWriter {
@@ -236,7 +244,23 @@ fn main() -> eframe::Result<()> {
         exit_after_secs: args.exit_after_secs,
     };
 
+    let use_wgpu = if args.gl {
+        false
+    } else if args.dx12 {
+        true
+    } else {
+        app::read_saved_use_wgpu_pref()
+    };
+    let renderer = if use_wgpu {
+        tracing::info!("UI renderer: DirectX 12 / wgpu");
+        eframe::Renderer::Wgpu
+    } else {
+        tracing::info!("UI renderer: OpenGL (Glow Anti-Flicker Mode)");
+        eframe::Renderer::Glow
+    };
+
     let native_opts = eframe::NativeOptions {
+        renderer,
         viewport: egui::ViewportBuilder::default()
             .with_title("KILLA KIWI — 120fps Voice, Stream & Chat")
             .with_inner_size([1280.0, 800.0])
