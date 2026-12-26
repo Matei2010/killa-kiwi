@@ -123,33 +123,48 @@ pub fn route_datagram(state: &ServerState, sender: &PeerState, raw: Bytes) {
             .unwrap_or_default();
 
         match decide_forward(&header, &sub, pub_simulcast, pub_dual_audio) {
-            ForwardDecision::Forward => match peer.conn.send_datagram(raw.clone()) {
-                Ok(()) => {
-                    if is_video {
-                        sender.video_stats.lock().fwd_pkts += 1;
-                    }
-                    state.record_media_egress(len);
+            ForwardDecision::Forward => {
+                // Strictly reserve 64 KiB of each viewer's 256 KiB QUIC datagram send buffer for
+                // Voice (MicAudio) & Stream Audio (AppStreamAudio) so video bursts NEVER evict
+                // audio packets or build multi-second bufferbloat toward slower viewers!
+                const AUDIO_HEADROOM_BYTES: usize = 64 * 1024;
+                if is_video
+                    && peer.conn.datagram_send_buffer_space() < raw.len() + AUDIO_HEADROOM_BYTES
+                {
                     state
                         .metrics
-                        .forwarded_packets
+                        .dropped_temporal_packets
                         .fetch_add(1, Ordering::Relaxed);
+                    continue;
                 }
-                Err(e) => {
-                    if is_video {
-                        let mut st = sender.video_stats.lock();
-                        st.send_errs += 1;
-                        if st.send_errs <= 5 || st.send_errs % 100 == 0 {
-                            tracing::warn!(
-                                "SFU send_datagram ERR #{}: sender=#{sender_id} -> peer=#{} len={} max_dg={:?} err={e}",
-                                st.send_errs,
-                                peer.id,
-                                raw.len(),
-                                peer.conn.max_datagram_size()
-                            );
+                match peer.conn.send_datagram(raw.clone()) {
+                    Ok(()) => {
+                        if is_video {
+                            sender.video_stats.lock().fwd_pkts += 1;
+                        }
+                        state.record_media_egress(len);
+                        state
+                            .metrics
+                            .forwarded_packets
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        if is_video {
+                            let mut st = sender.video_stats.lock();
+                            st.send_errs += 1;
+                            if st.send_errs <= 5 || st.send_errs % 100 == 0 {
+                                tracing::warn!(
+                                    "SFU send_datagram ERR #{}: sender=#{sender_id} -> peer=#{} len={} max_dg={:?} err={e}",
+                                    st.send_errs,
+                                    peer.id,
+                                    raw.len(),
+                                    peer.conn.max_datagram_size()
+                                );
+                            }
                         }
                     }
                 }
-            },
+            }
             ForwardDecision::DropTemporal => {
                 state
                     .metrics

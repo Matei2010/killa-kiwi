@@ -571,6 +571,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         {
             warn!("failed sending AuthSuccess to #{user_id}: {e}");
             state.peers.remove(&user_id);
+    state.end_calls_for_user(user_id, &format!("{display_name} disconnected"));
             return;
         }
     }
@@ -582,7 +583,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         user_id,
         server_name: state.server_name.clone(),
         channels: channels.clone(),
-        users: state.snapshot_users(),
+        users: state.snapshot_users_for(user_id),
         soundboard,
         stats: state.snapshot_stats(1.0),
         max_upload_mb: state.max_upload_mb,
@@ -593,6 +594,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
     if let Err(e) = write_json_frame(&mut send, &welcome).await {
         warn!("failed sending Welcome to #{user_id}: {e}");
         state.peers.remove(&user_id);
+    state.end_calls_for_user(user_id, &format!("{display_name} disconnected"));
         return;
     }
 
@@ -660,6 +662,7 @@ pub async fn handle_connection(state: Arc<ServerState>, conn: Connection) {
         (info.accent_color, info.avatar_b64.clone(), info.avatar_cosmetic)
     };
     state.peers.remove(&user_id);
+    state.end_calls_for_user(user_id, &format!("{display_name} disconnected"));
     if let Some(acc_id) = account_id {
         state.db.touch_account_last_seen(acc_id);
     } else if !state.require_auth {
@@ -788,14 +791,31 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
             }
         }
         ClientMsg::JoinVoice { channel_id } => {
+            if !state.can_join_voice_channel(peer.id, channel_id) {
+                peer.send_ctrl(ServerMsg::Error {
+                    message: "Cannot join a private 1-on-1 call.".into(),
+                });
+                return;
+            }
+            // If leaving an existing private call for a public channel, close the private call cleanly.
+            if let Some(call) = state.find_user_call(peer.id) {
+                if call.channel_id != channel_id {
+                    let my_name = peer.info.read().name.clone();
+                    state.end_calls_for_user(peer.id, &format!("{my_name} left the private call"));
+                }
+            }
             let updated = {
                 let mut info = peer.info.write();
                 info.voice_channel = Some(channel_id);
                 info.clone()
             };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+            state.broadcast_user_updated(&updated);
         }
         ClientMsg::LeaveVoice => {
+            if state.find_user_call(peer.id).is_some() {
+                let my_name = peer.info.read().name.clone();
+                state.end_calls_for_user(peer.id, &format!("{my_name} ended the call"));
+            }
             let updated = {
                 let mut info = peer.info.write();
                 info.voice_channel = None;
@@ -803,7 +823,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
                 info.streaming = None;
                 info.clone()
             };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+            state.broadcast_user_updated(&updated);
         }
         ClientMsg::UpdateVoiceState {
             muted,
@@ -820,7 +840,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
                 info.audio_config = audio_config;
                 info.clone()
             };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+            state.broadcast_user_updated(&updated);
         }
         ClientMsg::StartStream { mut config } => {
             config.clamp();
@@ -829,7 +849,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
                 info.streaming = Some(config);
                 info.clone()
             };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+            state.broadcast_user_updated(&updated);
         }
         ClientMsg::StopStream => {
             let updated = {
@@ -837,7 +857,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
                 info.streaming = None;
                 info.clone()
             };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+            state.broadcast_user_updated(&updated);
         }
         ClientMsg::UpdateSubscription {
             target_user_id,
@@ -925,7 +945,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
                 info.activity = activity;
                 info.clone()
             };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+            state.broadcast_user_updated(&updated);
         }
         ClientMsg::UpdateProfile {
             accent_color,
@@ -964,7 +984,7 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
                 }
                 info.clone()
             };
-            state.broadcast_ctrl(ServerMsg::UserUpdated(updated), None);
+            state.broadcast_user_updated(&updated);
         }
         ClientMsg::UpdateServerIcon { icon_b64 } => {
             let cleaned = icon_b64
@@ -997,6 +1017,164 @@ fn dispatch_control_msg(state: &ServerState, peer: &PeerState, msg: ClientMsg) {
         }
         ClientMsg::AuthLogout { session_token } => {
             state.db.delete_session(&session_token);
+        }
+        ClientMsg::CallUser { target_user_id } => {
+            if target_user_id == peer.id {
+                peer.send_ctrl(ServerMsg::CallEnded {
+                    call_id: 0,
+                    reason: "You cannot call yourself.".into(),
+                });
+                return;
+            }
+            let Some(target) = state.peers.get(&target_user_id).map(|p| p.value().clone()) else {
+                peer.send_ctrl(ServerMsg::CallEnded {
+                    call_id: 0,
+                    reason: "User is offline.".into(),
+                });
+                return;
+            };
+            let (target_name, target_presence) = {
+                let info = target.info.read();
+                (info.name.clone(), info.presence)
+            };
+            if target_presence == killa_protocol::PresenceStatus::DoNotDisturb {
+                peer.send_ctrl(ServerMsg::CallEnded {
+                    call_id: 0,
+                    reason: format!("{target_name} is in Do Not Disturb."),
+                });
+                return;
+            }
+            if state.find_user_call(peer.id).is_some() {
+                peer.send_ctrl(ServerMsg::CallEnded {
+                    call_id: 0,
+                    reason: "You are already in a private call.".into(),
+                });
+                return;
+            }
+            if state.find_user_call(target_user_id).is_some() {
+                peer.send_ctrl(ServerMsg::CallEnded {
+                    call_id: 0,
+                    reason: format!("{target_name} is already in another call."),
+                });
+                return;
+            }
+            let from_name = peer.info.read().name.clone();
+            let (call_id, channel_id) = state.alloc_call_id();
+            state.active_calls.insert(
+                call_id,
+                crate::state::PrivateCall {
+                    call_id,
+                    channel_id,
+                    caller_id: peer.id,
+                    callee_id: target_user_id,
+                    accepted: false,
+                },
+            );
+            target.send_ctrl(ServerMsg::IncomingCall {
+                call_id,
+                from_user_id: peer.id,
+                from_name: from_name.clone(),
+            });
+            peer.send_ctrl(ServerMsg::CallRinging {
+                call_id,
+                target_user_id,
+                target_name: target_name.clone(),
+            });
+            info!("private call #{call_id}: '{from_name}' (#{}) -> '{target_name}' (#{target_user_id})", peer.id);
+        }
+        ClientMsg::AcceptCall { call_id } => {
+            let call_opt = state.active_calls.get_mut(&call_id).and_then(|mut entry| {
+                if entry.callee_id == peer.id && !entry.accepted {
+                    entry.accepted = true;
+                    Some(entry.clone())
+                } else {
+                    None
+                }
+            });
+            let Some(call) = call_opt else {
+                peer.send_ctrl(ServerMsg::CallEnded {
+                    call_id,
+                    reason: "Call is no longer available.".into(),
+                });
+                return;
+            };
+            let Some(caller) = state.peers.get(&call.caller_id).map(|p| p.value().clone()) else {
+                state.active_calls.remove(&call_id);
+                peer.send_ctrl(ServerMsg::CallEnded {
+                    call_id,
+                    reason: "Caller disconnected.".into(),
+                });
+                return;
+            };
+            let caller_updated = {
+                let mut info = caller.info.write();
+                info.voice_channel = Some(call.channel_id);
+                info.streaming = None;
+                info.clone()
+            };
+            let callee_updated = {
+                let mut info = peer.info.write();
+                info.voice_channel = Some(call.channel_id);
+                info.streaming = None;
+                info.clone()
+            };
+            // Broadcast masked UserUpdated so caller & callee see each other in the private channel,
+            // while non-participants see them leave any public voice channel cleanly!
+            state.broadcast_user_updated(&caller_updated);
+            state.broadcast_user_updated(&callee_updated);
+
+            caller.send_ctrl(ServerMsg::CallConnected {
+                call_id,
+                channel_id: call.channel_id,
+                peer_user_id: peer.id,
+                peer_name: callee_updated.name.clone(),
+            });
+            peer.send_ctrl(ServerMsg::CallConnected {
+                call_id,
+                channel_id: call.channel_id,
+                peer_user_id: call.caller_id,
+                peer_name: caller_updated.name.clone(),
+            });
+            info!(
+                "private call #{call_id} CONNECTED on private ch={} ('{}' <-> '{}')",
+                call.channel_id, caller_updated.name, callee_updated.name
+            );
+        }
+        ClientMsg::DeclineCall { call_id } => {
+            if let Some((_, call)) = state.active_calls.remove(&call_id) {
+                if call.caller_id == peer.id || call.callee_id == peer.id {
+                    let my_name = peer.info.read().name.clone();
+                    let reason = if call.caller_id == peer.id {
+                        format!("{my_name} cancelled the call.")
+                    } else {
+                        format!("{my_name} declined the call.")
+                    };
+                    for pid in [call.caller_id, call.callee_id] {
+                        if let Some(p) = state.peers.get(&pid) {
+                            p.send_ctrl(ServerMsg::CallEnded {
+                                call_id,
+                                reason: reason.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    // Not a participant — restore entry.
+                    state.active_calls.insert(call_id, call);
+                }
+            }
+        }
+        ClientMsg::EndCall { call_id } => {
+            if let Some(entry) = state.active_calls.get(&call_id) {
+                let is_part = entry.caller_id == peer.id || entry.callee_id == peer.id;
+                drop(entry);
+                if is_part {
+                    let my_name = peer.info.read().name.clone();
+                    state.end_calls_for_user(peer.id, &format!("{my_name} ended the call."));
+                }
+            } else {
+                let my_name = peer.info.read().name.clone();
+                state.end_calls_for_user(peer.id, &format!("{my_name} ended the call."));
+            }
         }
         // Auth handshake & legacy P2P messages ignored once inside room.
         ClientMsg::AuthRegister { .. }

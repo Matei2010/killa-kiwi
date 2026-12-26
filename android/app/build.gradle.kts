@@ -11,8 +11,8 @@ android {
     applicationId = "com.killakiwi.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 8
-    versionName = "0.13.0"
+    versionCode = 9
+    versionName = "0.14.0"
   }
 
   buildTypes {

@@ -16,7 +16,10 @@ use std::time::Instant;
 use crate::activity::{ActivityMonitor, LocalActivitySnapshot};
 use crate::hotkeys::{HotkeyAction, HotkeyConfig, HotkeyRegistry};
 use crate::media_bridge::{ClipAudioSource, MediaBridge};
-use crate::net::{derive_bootstrap_room_cipher, spawn_client, NetCommand, NetEvent, NetHandle};
+use crate::net::{
+    derive_bootstrap_room_cipher, spawn_client, NetCommand, NetEvent, NetHandle,
+    OutgoingDgramChannels,
+};
 use crate::theme::{
     card_shadow, draw_update_banner, install_system_fallback_fonts, segmented_button,
     segmented_pill_frame, KillaPalette, UiCustomization,
@@ -278,6 +281,32 @@ pub fn read_saved_use_wgpu_pref() -> bool {
     load_prefs().map(|p| p.use_wgpu_renderer).unwrap_or(false)
 }
 
+#[derive(Debug, Clone)]
+pub struct IncomingCallState {
+    pub call_id: u64,
+    pub from_user_id: UserId,
+    pub from_name: String,
+    pub last_ring_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingCallState {
+    pub call_id: u64,
+    pub target_user_id: UserId,
+    pub target_name: String,
+    #[allow(dead_code)]
+    pub started_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivePrivateCall {
+    pub call_id: u64,
+    pub channel_id: ChannelId,
+    pub peer_user_id: UserId,
+    pub peer_name: String,
+    pub connected_at: Instant,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppTab {
     #[default]
@@ -368,6 +397,11 @@ pub struct KillaApp {
     pub show_new_channel_modal: bool,
     pub new_channel_name: String,
     pub new_channel_kind: ChannelKind,
+
+    // Private 1-on-1 Call state
+    pub incoming_call: Option<IncomingCallState>,
+    pub outgoing_call: Option<OutgoingCallState>,
+    pub active_private_call: Option<ActivePrivateCall>,
 
     // Voice & streaming configs
     pub media: MediaBridge,
@@ -626,8 +660,7 @@ impl KillaApp {
             .map(|p| p.peer_video_rx_by_name.clone())
             .unwrap_or_default();
 
-        let (dummy_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let mut media = MediaBridge::new(dummy_tx);
+        let mut media = MediaBridge::new(OutgoingDgramChannels::dummy());
         media.set_master_volume(master_output_volume);
         media.set_replay_duration_secs(clip_length_secs as u64);
         media.update_audio_sender(audio_sender.clone());
@@ -753,6 +786,9 @@ impl KillaApp {
             show_new_channel_modal: false,
             new_channel_name: String::new(),
             new_channel_kind: ChannelKind::Text,
+            incoming_call: None,
+            outgoing_call: None,
+            active_private_call: None,
             media,
             audio_sender,
             video_sender,
@@ -869,6 +905,22 @@ impl KillaApp {
                         offset_y: -12.0,
                     });
                     AppTab::Settings
+                }
+                Some("private_call") => {
+                    app.incoming_call = Some(IncomingCallState {
+                        call_id: 42,
+                        from_user_id: 2,
+                        from_name: "SS HH 88".into(),
+                        last_ring_at: Instant::now(),
+                    });
+                    app.active_private_call = Some(ActivePrivateCall {
+                        call_id: 7,
+                        channel_id: killa_protocol::PRIVATE_CALL_CHANNEL_BASE + 7,
+                        peer_user_id: 3,
+                        peer_name: "Lemon_098".into(),
+                        connected_at: Instant::now() - std::time::Duration::from_secs(125),
+                    });
+                    AppTab::Stage
                 }
                 _ => AppTab::Stage,
             };
@@ -1432,7 +1484,7 @@ impl KillaApp {
             self.rt.handle(),
             invite.clone(),
             msg,
-            self.media.incoming_dgram_sender(),
+            self.media.incoming_dgram_router(),
         );
         self.media.set_dgram_sender(handle.dgram_tx.clone());
         self.sync_media_runtime();
@@ -1593,6 +1645,9 @@ impl KillaApp {
         self.server_icon_b64 = srv.icon_b64.clone();
         self.my_user_id = None;
         self.my_voice_channel = None;
+        self.incoming_call = None;
+        self.outgoing_call = None;
+        self.active_private_call = None;
         self.channels.clear();
         self.users.clear();
         self.offline_members.clear();
@@ -1815,6 +1870,9 @@ impl KillaApp {
         }
         self.connected = false;
         self.my_voice_channel = None;
+        self.incoming_call = None;
+        self.outgoing_call = None;
+        self.active_private_call = None;
         self.sync_media_runtime();
         self.channels.clear();
         self.users.clear();
@@ -1823,6 +1881,9 @@ impl KillaApp {
     }
 
     pub fn join_voice_channel(&mut self, channel_id: ChannelId) {
+        if self.active_private_call.as_ref().is_some_and(|c| c.channel_id != channel_id) {
+            self.active_private_call = None;
+        }
         if self.my_voice_channel != Some(channel_id) {
             self.media.clear_all_remote_streams(self.my_user_id);
             let my_id = self.my_user_id;
@@ -1841,6 +1902,7 @@ impl KillaApp {
     }
 
     pub fn leave_voice(&mut self) {
+        let active_call = self.active_private_call.take();
         if self.is_streaming {
             self.toggle_streaming();
         }
@@ -1852,8 +1914,59 @@ impl KillaApp {
         self.sync_media_runtime();
         self.media.play_builtin_sfx("builtin:leave");
         if let Some(net) = &self.net {
-            net.send_ctrl(ClientMsg::LeaveVoice);
+            if let Some(c) = active_call {
+                net.send_ctrl(ClientMsg::EndCall { call_id: c.call_id });
+            } else {
+                net.send_ctrl(ClientMsg::LeaveVoice);
+            }
         }
+    }
+
+    pub fn start_private_call(&mut self, target_user_id: UserId) {
+        if Some(target_user_id) == self.my_user_id {
+            return;
+        }
+        if self.active_private_call.is_some() || self.outgoing_call.is_some() {
+            self.push_toast("You are already in or placing a private call.");
+            return;
+        }
+        if let Some(net) = &self.net {
+            net.send_ctrl(ClientMsg::CallUser { target_user_id });
+        }
+    }
+
+    pub fn accept_incoming_call(&mut self) {
+        if let Some(inc) = self.incoming_call.take() {
+            if let Some(net) = &self.net {
+                net.send_ctrl(ClientMsg::AcceptCall {
+                    call_id: inc.call_id,
+                });
+            }
+        }
+    }
+
+    pub fn decline_incoming_call(&mut self) {
+        if let Some(inc) = self.incoming_call.take() {
+            if let Some(net) = &self.net {
+                net.send_ctrl(ClientMsg::DeclineCall {
+                    call_id: inc.call_id,
+                });
+            }
+        }
+    }
+
+    pub fn cancel_outgoing_call(&mut self) {
+        if let Some(out) = self.outgoing_call.take() {
+            if let Some(net) = &self.net {
+                net.send_ctrl(ClientMsg::DeclineCall {
+                    call_id: out.call_id,
+                });
+            }
+        }
+    }
+
+    pub fn hang_up_private_call(&mut self) {
+        self.leave_voice();
     }
 
     pub fn toggle_mute(&mut self) {
@@ -2346,6 +2459,16 @@ impl KillaApp {
             }
         }
 
+        // Repeat ringtone gently every 2.6s while an incoming private call is ringing!
+        if let Some(inc) = self.incoming_call.as_mut() {
+            if self.effective_presence != PresenceStatus::DoNotDisturb
+                && inc.last_ring_at.elapsed() >= std::time::Duration::from_millis(2600)
+            {
+                inc.last_ring_at = Instant::now();
+                self.media.play_builtin_sfx("builtin:ring");
+            }
+        }
+
         // Expire old toasts
         while let Some((_, ts)) = self.toasts.front() {
             if ts.elapsed().as_secs() >= 4 {
@@ -2730,6 +2853,106 @@ impl KillaApp {
             ServerMsg::Pong { .. } => {}
             ServerMsg::Stats(s) => self.server_stats = s,
             ServerMsg::OfflineMembersUpdated(list) => self.offline_members = list,
+            ServerMsg::IncomingCall {
+                call_id,
+                from_user_id,
+                from_name,
+            } => {
+                self.incoming_call = Some(IncomingCallState {
+                    call_id,
+                    from_user_id,
+                    from_name: from_name.clone(),
+                    last_ring_at: Instant::now(),
+                });
+                if self.effective_presence != PresenceStatus::DoNotDisturb {
+                    self.media.play_builtin_sfx("builtin:ring");
+                }
+                self.push_toast(format!("Incoming private call from {from_name}"));
+            }
+            ServerMsg::CallRinging {
+                call_id,
+                target_user_id,
+                target_name,
+            } => {
+                self.outgoing_call = Some(OutgoingCallState {
+                    call_id,
+                    target_user_id,
+                    target_name: target_name.clone(),
+                    started_at: Instant::now(),
+                });
+                self.push_toast(format!("Calling {target_name}..."));
+            }
+            ServerMsg::CallConnected {
+                call_id,
+                channel_id,
+                peer_user_id,
+                peer_name,
+            } => {
+                self.incoming_call = None;
+                self.outgoing_call = None;
+                if self.is_streaming && self.my_voice_channel != Some(channel_id) {
+                    self.media.stop_streaming();
+                    self.is_streaming = false;
+                }
+                self.media.clear_all_remote_streams(self.my_user_id);
+                let my_id = self.my_user_id;
+                self.video_textures.retain(|&uid, _| Some(uid) == my_id);
+                self.focused_stream = None;
+                self.pip_streams.clear();
+                self.my_voice_channel = Some(channel_id);
+                self.active_private_call = Some(ActivePrivateCall {
+                    call_id,
+                    channel_id,
+                    peer_user_id,
+                    peer_name: peer_name.clone(),
+                    connected_at: Instant::now(),
+                });
+                self.active_tab = AppTab::Stage;
+                self.sync_media_runtime();
+                self.push_voice_state();
+                self.media.play_builtin_sfx("builtin:join");
+                self.push_toast(format!("Private call connected with {peer_name}"));
+            }
+            ServerMsg::CallEnded { call_id, reason } => {
+                let mut was_active = false;
+                if self.incoming_call.as_ref().is_some_and(|c| c.call_id == call_id || call_id == 0) {
+                    self.incoming_call = None;
+                }
+                if self.outgoing_call.as_ref().is_some_and(|c| c.call_id == call_id || call_id == 0) {
+                    self.outgoing_call = None;
+                }
+                if let Some(active) = self.active_private_call.as_ref() {
+                    if active.call_id == call_id || call_id == 0 {
+                        let priv_ch = active.channel_id;
+                        self.active_private_call = None;
+                        was_active = true;
+                        if self.my_voice_channel == Some(priv_ch) {
+                            if self.is_streaming {
+                                self.media.stop_streaming();
+                                self.is_streaming = false;
+                                if let Some(net) = &self.net {
+                                    net.send_ctrl(ClientMsg::StopStream);
+                                }
+                                if self.replay_clips_enabled {
+                                    self.sync_replay_recorder();
+                                }
+                            }
+                            self.my_voice_channel = None;
+                            self.media.clear_all_remote_streams(None);
+                            self.video_textures.clear();
+                            self.focused_stream = None;
+                            self.pip_streams.clear();
+                            self.sync_media_runtime();
+                        }
+                    }
+                }
+                if was_active {
+                    self.media.play_builtin_sfx("builtin:leave");
+                }
+                if !reason.trim().is_empty() {
+                    self.push_toast(reason);
+                }
+            }
             ServerMsg::PeerEndpointsUpdated(_)
             | ServerMsg::PunchNow { .. }
             | ServerMsg::RelayTreeUpdated(_)
@@ -3377,6 +3600,103 @@ impl eframe::App for KillaApp {
                         }
                     });
                 });
+        }
+
+        // Floating Incoming Private Call overlay (top-center, always visible on any tab)
+        if let Some(inc) = self.incoming_call.clone() {
+            let pal = self.palette();
+            let caller_info = self.users.iter().find(|u| u.id == inc.from_user_id).cloned();
+            let (accent, avatar_b64, cosmetic) = caller_info
+                .map(|u| (u.accent_color, u.avatar_b64, u.avatar_cosmetic))
+                .unwrap_or(([148, 200, 62], None, AvatarCosmetic::None));
+            let mut accept_clicked = false;
+            let mut decline_clicked = false;
+
+            egui::Area::new(egui::Id::unique("killa_incoming_call_card"))
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, 18.0))
+                .show(&ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(pal.panel)
+                        .stroke(Stroke::new(1.5, pal.accent))
+                        .corner_radius(CornerRadius::same(14))
+                        .shadow(card_shadow(&pal))
+                        .inner_margin(egui::Margin::symmetric(18, 14))
+                        .show(ui, |ui| {
+                            ui.set_min_width(340.0);
+                            ui.horizontal(|ui| {
+                                crate::theme::draw_avatar_styled(
+                                    ui,
+                                    &inc.from_name,
+                                    accent,
+                                    avatar_b64.as_deref(),
+                                    cosmetic,
+                                    20.0,
+                                    true,
+                                    Some(PresenceStatus::Online),
+                                    pal.panel,
+                                    &pal,
+                                );
+                                ui.add_space(6.0);
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.label(
+                                        RichText::new("Incoming Private Call")
+                                            .size(10.5)
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(&inc.from_name)
+                                            .size(15.0)
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let dec_btn = egui::Button::new(
+                                            RichText::new("Decline")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(pal.crimson)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(egui::Vec2::new(72.0, 32.0));
+                                        if ui.add(dec_btn).clicked() {
+                                            decline_clicked = true;
+                                        }
+                                        let acc_btn = egui::Button::new(
+                                            RichText::new("Accept")
+                                                .size(12.0)
+                                                .strong()
+                                                .color(if pal.is_light {
+                                                    egui::Color32::WHITE
+                                                } else {
+                                                    pal.bg
+                                                }),
+                                        )
+                                        .fill(pal.accent)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(egui::Vec2::new(72.0, 32.0));
+                                        if ui.add(acc_btn).clicked() {
+                                            accept_clicked = true;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
+
+            if accept_clicked {
+                self.accept_incoming_call();
+            } else if decline_clicked {
+                self.decline_incoming_call();
+            }
         }
 
         // Toast notifications (bottom right)

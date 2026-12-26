@@ -5,9 +5,11 @@ use killa_media::{
     create_decoder, create_encoder, fragment_video_frame, list_audio_devices, list_capture_windows,
     list_monitors, probe_hardware_capabilities, AppAudioCapture, AudioEngine, AudioMeter,
     BuiltinSfx, CaptureSource, CapturedFrame, FrameReassembler, IncomingAudioPacket,
-    KillaOpusEncoder, MonitorTarget, OutgoingAudioPacket, ReplayAudioFrame, ReplayBuffer,
-    ReplayVideoFrame, ScreenCapturer, VideoDecoder, WindowTarget,
+    KillaOpusEncoder, LoopbackMode, MonitorTarget, OutgoingAudioPacket, ReplayAudioFrame,
+    ReplayBuffer, ReplayVideoFrame, ScreenCapturer, VideoDecoder, WindowTarget,
 };
+use killa_media::killa_raw::fit_dimensions_even;
+use crate::net::{IncomingDgramRouter, OutgoingDgramChannels};
 use killa_protocol::{
     decode_datagram, encode_datagram, AudioCodec, AudioReceiverConfig, AudioSenderConfig,
     HardwareCapabilities, MediaHeader, PacketKind, RoomCipher, UserId, VideoCodec,
@@ -147,7 +149,7 @@ pub struct MediaRuntimeState {
     /// Counts viewer keyframe/drop requests so ABR can back off smoothly on packet loss.
     pub viewer_nack_count: AtomicU32,
     pub room_cipher: RwLock<Option<RoomCipher>>,
-    pub outgoing_dgram_tx: RwLock<Option<tokio::sync::mpsc::UnboundedSender<Bytes>>>,
+    pub outgoing_dgram_tx: RwLock<Option<OutgoingDgramChannels>>,
 }
 
 impl Default for MediaRuntimeState {
@@ -179,7 +181,7 @@ pub struct MediaBridge {
     pub runtime: Arc<MediaRuntimeState>,
     audio: Arc<RwLock<Option<AudioEngine>>>,
     audio_out_tx: Sender<OutgoingAudioPacket>,
-    in_dgram_tx: Sender<Bytes>,
+    in_router: IncomingDgramRouter,
     app_audio_capture: Option<AppAudioCapture>,
     app_audio_stop: Arc<AtomicBool>,
     clip_audio_capture: Option<AppAudioCapture>,
@@ -218,12 +220,12 @@ pub struct MediaBridge {
     frame_id_seq: AtomicU32,
     audio_id_seq: Arc<AtomicU32>,
     start_instant: Instant,
-    outgoing_dgram_tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    outgoing_dgram_tx: OutgoingDgramChannels,
     bg_stop: Arc<AtomicBool>,
 }
 
 impl MediaBridge {
-    pub fn new(outgoing_dgram_tx: tokio::sync::mpsc::UnboundedSender<Bytes>) -> Self {
+    pub fn new(outgoing_dgram_tx: OutgoingDgramChannels) -> Self {
         let hw_caps = probe_hardware_capabilities();
         let (input_devices, output_devices) = list_audio_devices();
         let monitors = list_monitors();
@@ -234,7 +236,13 @@ impl MediaBridge {
         *runtime.outgoing_dgram_tx.write() = Some(outgoing_dgram_tx.clone());
 
         let (audio_out_tx, audio_out_rx) = bounded::<OutgoingAudioPacket>(256);
-        let (in_dgram_tx, in_dgram_rx) = unbounded::<Bytes>();
+        // Strictly separated bounded incoming channels: Audio NEVER waits behind video decoding!
+        let (in_audio_tx, in_audio_rx) = bounded::<Bytes>(256);
+        let (in_video_tx, in_video_rx) = bounded::<Bytes>(256);
+        let in_router = IncomingDgramRouter {
+            audio_tx: in_audio_tx,
+            video_tx: in_video_tx,
+        };
 
         let initial_audio =
             AudioEngine::start(None, None, AudioSenderConfig::default(), audio_out_tx.clone()).ok();
@@ -334,7 +342,7 @@ impl MediaBridge {
                         } else {
                             encode_datagram(&header, &pkt.opus_bytes)
                         };
-                        let _ = dgram_tx.send(dg);
+                        dgram_tx.send_audio(dg);
 
                         if let Some(saver) = pkt.saver_opus_bytes {
                             let mut s_header = header;
@@ -349,17 +357,79 @@ impl MediaBridge {
                             } else {
                                 encode_datagram(&s_header, &saver)
                             };
-                            let _ = dgram_tx.send(s_dg);
+                            dgram_tx.send_audio(s_dg);
                         }
                     }
                 });
         }
 
-        // Dedicated background RX thread: decrypts incoming audio & decodes video immediately
-        // without blocking on egui frame rendering (fixes silent audio when minimized!).
+        // Dedicated high-priority incoming AUDIO thread: decrypts & feeds Voice + Stream Audio immediately
+        // with sub-millisecond latency — NEVER blocked behind 120 FPS video decoding!
         {
             let rt = runtime.clone();
             let audio_arc = audio.clone();
+            let stop = bg_stop.clone();
+            let _ = std::thread::Builder::new()
+                .name("killa-audio-rx-net".into())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Ok(raw) = in_audio_rx.recv_timeout(Duration::from_millis(50)) else {
+                            continue;
+                        };
+                        let Ok((header, payload)) = decode_datagram(raw) else {
+                            continue;
+                        };
+                        let plain = if header.is_e2ee() {
+                            if !rt.e2ee_enabled.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let cipher_opt = rt.room_cipher.read().clone();
+                            let Some(cipher) = cipher_opt else {
+                                continue;
+                            };
+                            match cipher.decrypt_media(&header, &payload) {
+                                Ok(p) => p,
+                                Err(_) => continue,
+                            }
+                        } else {
+                            payload.to_vec()
+                        };
+                        match header.kind {
+                            PacketKind::MicAudio => {
+                                if !rt.in_voice.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if let Some(a) = audio_arc.read().as_ref() {
+                                    a.push_incoming(IncomingAudioPacket {
+                                        sender_id: header.sender_id,
+                                        opus_bytes: plain,
+                                        stereo: header.is_stereo(),
+                                        is_app_audio: false,
+                                    });
+                                }
+                            }
+                            PacketKind::AppStreamAudio => {
+                                if !rt.in_voice.load(Ordering::Relaxed) {
+                                    continue;
+                                }
+                                if let Some(a) = audio_arc.read().as_ref() {
+                                    a.push_incoming(IncomingAudioPacket {
+                                        sender_id: header.sender_id,
+                                        opus_bytes: plain,
+                                        stereo: true,
+                                        is_app_audio: true,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                });
+        }
+
+        // Dedicated background VIDEO RX thread: decrypts, reassembles & decodes incoming streams.
+        {
+            let rt = runtime.clone();
             let decs_arc = decoders.clone();
             let frames_arc = latest_frames.clone();
             let dbg_arc = peer_video_debug.clone();
@@ -367,10 +437,9 @@ impl MediaBridge {
             let key_tx = keyframe_req_tx.clone();
             let stop = bg_stop.clone();
             let _ = std::thread::Builder::new()
-                .name("killa-media-rx".into())
+                .name("killa-video-rx".into())
                 .spawn(move || {
                     let mut rx_last_log = Instant::now();
-                    let mut rx_audio_pkts: u64 = 0;
                     let mut rx_video_pkts: u64 = 0;
                     let mut rx_decrypt_errs: u64 = 0;
                     let mut rx_decoded_ok: u64 = 0;
@@ -378,12 +447,17 @@ impl MediaBridge {
                     let mut rx_last_dims = (0u32, 0u32);
                     let mut rx_last_backend = String::new();
                     while !stop.load(Ordering::Relaxed) {
-                        let Ok(raw) = in_dgram_rx.recv_timeout(Duration::from_millis(50)) else {
+                        let Ok(raw) = in_video_rx.recv_timeout(Duration::from_millis(50)) else {
                             continue;
                         };
                         let Ok((header, payload)) = decode_datagram(raw) else {
                             continue;
                         };
+                        if header.kind != PacketKind::VideoFragment
+                            || !rt.in_voice.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
                         let plain = if header.is_e2ee() {
                             if !rt.e2ee_enabled.load(Ordering::Relaxed) {
                                 continue;
@@ -403,37 +477,8 @@ impl MediaBridge {
                             payload.to_vec()
                         };
 
-                        match header.kind {
-                            PacketKind::MicAudio => {
-                                rx_audio_pkts += 1;
-                                if let Some(a) = audio_arc.read().as_ref() {
-                                    a.push_incoming(IncomingAudioPacket {
-                                        sender_id: header.sender_id,
-                                        opus_bytes: plain,
-                                        stereo: header.is_stereo(),
-                                        is_app_audio: false,
-                                    });
-                                }
-                            }
-                            PacketKind::AppStreamAudio => {
-                                if !rt.in_voice.load(Ordering::Relaxed) {
-                                    continue;
-                                }
-                                rx_audio_pkts += 1;
-                                if let Some(a) = audio_arc.read().as_ref() {
-                                    a.push_incoming(IncomingAudioPacket {
-                                        sender_id: header.sender_id,
-                                        opus_bytes: plain,
-                                        stereo: true,
-                                        is_app_audio: true,
-                                    });
-                                }
-                            }
-                            PacketKind::SoundboardAudio => {}
-                            PacketKind::VideoFragment => {
-                                if !rt.in_voice.load(Ordering::Relaxed) {
-                                    continue;
-                                }
+                        {
+                            {
                                 rx_video_pkts += 1;
                                 let sender_id = header.sender_id;
                                 {
@@ -608,7 +653,7 @@ impl MediaBridge {
                                 }
                                 if rx_last_log.elapsed() >= Duration::from_secs(2) {
                                     tracing::info!(
-                                        "MEDIA RX stats: peer=#{sender_id} audio_pkts={rx_audio_pkts} video_pkts={rx_video_pkts} dec_err_e2ee={rx_decrypt_errs} reasm_frames={cur_completed} drops={cur_drops} decoded_ok={rx_decoded_ok} decode_errs={rx_decode_errs} last_dims={rx_last_dims:?} wait_key={} backend='{rx_last_backend}'",
+                                        "VIDEO RX stats: peer=#{sender_id} video_pkts={rx_video_pkts} dec_err_e2ee={rx_decrypt_errs} reasm_frames={cur_completed} drops={cur_drops} decoded_ok={rx_decoded_ok} decode_errs={rx_decode_errs} last_dims={rx_last_dims:?} wait_key={} backend='{rx_last_backend}'",
                                         !st.got_keyframe
                                     );
                                     rx_last_log = Instant::now();
@@ -628,7 +673,7 @@ impl MediaBridge {
             runtime,
             audio,
             audio_out_tx,
-            in_dgram_tx,
+            in_router,
             app_audio_capture: None,
             app_audio_stop: Arc::new(AtomicBool::new(false)),
             clip_audio_capture: None,
@@ -673,8 +718,8 @@ impl MediaBridge {
         }
     }
 
-    pub fn incoming_dgram_sender(&self) -> Sender<Bytes> {
-        self.in_dgram_tx.clone()
+    pub fn incoming_dgram_router(&self) -> IncomingDgramRouter {
+        self.in_router.clone()
     }
 
     pub fn sync_runtime(
@@ -698,9 +743,26 @@ impl MediaBridge {
         self.runtime.am_speaking.load(Ordering::Relaxed)
     }
 
-    pub fn set_dgram_sender(&mut self, tx: tokio::sync::mpsc::UnboundedSender<Bytes>) {
+    pub fn set_dgram_sender(&mut self, tx: OutgoingDgramChannels) {
         *self.runtime.outgoing_dgram_tx.write() = Some(tx.clone());
         self.outgoing_dgram_tx = tx;
+    }
+
+    fn resolve_source_dims(&self, source: &CaptureSource, fallback_w: u32, fallback_h: u32) -> (u32, u32) {
+        match source {
+            CaptureSource::Monitor(idx) => self
+                .monitors
+                .get(*idx)
+                .or_else(|| self.monitors.first())
+                .map(|m| (m.width, m.height))
+                .unwrap_or((fallback_w, fallback_h)),
+            CaptureSource::Window { hwnd, .. } => self
+                .windows
+                .iter()
+                .find(|w| w.hwnd == *hwnd)
+                .map(|w| (w.width, w.height))
+                .unwrap_or((fallback_w, fallback_h)),
+        }
     }
 
     pub fn refresh_sources(&mut self) {
@@ -900,14 +962,17 @@ impl MediaBridge {
 
         self.stop_background_replay();
 
-        // Cap background replay capture to 60 FPS (smooth clips with half the GPU/DWM MPO load).
+        // Cap background replay capture to 60 FPS (smooth clips with half the GPU/DWM MPO load)
+        // and preserve true source aspect ratio (never stretches 21:9, 16:10, or window captures!).
         let rec_fps = cfg.fps.clamp(15, 60);
-        let (cap_tx, cap_rx) = bounded::<CapturedFrame>(4);
+        let (src_w, src_h) = self.resolve_source_dims(&source, cfg.width, cfg.height);
+        let (enc_w, enc_h) = fit_dimensions_even(src_w, src_h, cfg.width, cfg.height);
+        let (cap_tx, cap_rx) = bounded::<CapturedFrame>(2);
         let capturer = ScreenCapturer::start(
             source.clone(),
             rec_fps,
-            cfg.width,
-            cfg.height,
+            enc_w,
+            enc_h,
             false,
             cap_tx,
         )?;
@@ -919,8 +984,8 @@ impl MediaBridge {
         let mut encoder = create_encoder(
             cfg.codec,
             &self.hw_caps,
-            cfg.width,
-            cfg.height,
+            enc_w,
+            enc_h,
             rec_fps,
             cfg.bitrate_kbps.clamp(2_000, 25_000),
         );
@@ -930,7 +995,7 @@ impl MediaBridge {
         {
             let mut rb = self.replay.lock();
             rb.clear();
-            rb.set_dimensions(cfg.width, cfg.height);
+            rb.set_dimensions(enc_w, enc_h);
             rb.set_max_duration_secs(duration_secs);
         }
 
@@ -1043,12 +1108,17 @@ impl MediaBridge {
             .clip_record_mic
             .store(clip_audio.includes_mic(), Ordering::Relaxed);
 
-        let (cap_tx, cap_rx) = bounded::<CapturedFrame>(4);
+        let (src_w, src_h) = self.resolve_source_dims(&source, cfg.width, cfg.height);
+        let (enc_w, enc_h) = fit_dimensions_even(src_w, src_h, cfg.width, cfg.height);
+        let (low_w, low_h) =
+            fit_dimensions_even(enc_w, enc_h, SERVER_RELAY_MAX_WIDTH, SERVER_RELAY_MAX_HEIGHT);
+
+        let (cap_tx, cap_rx) = bounded::<CapturedFrame>(2);
         let capturer = ScreenCapturer::start(
             source.clone(),
             cfg.fps,
-            cfg.width,
-            cfg.height,
+            enc_w,
+            enc_h,
             cfg.temporal_layers,
             cap_tx,
         )?;
@@ -1062,8 +1132,8 @@ impl MediaBridge {
         let mut hd_encoder = create_encoder(
             cfg.codec,
             &self.hw_caps,
-            cfg.width,
-            cfg.height,
+            enc_w,
+            enc_h,
             cfg.fps,
             cfg.bitrate_kbps,
         );
@@ -1074,8 +1144,8 @@ impl MediaBridge {
             let mut le = create_encoder(
                 active_codec,
                 &self.hw_caps,
-                SERVER_RELAY_MAX_WIDTH,
-                SERVER_RELAY_MAX_HEIGHT,
+                low_w,
+                low_h,
                 30,
                 SERVER_RELAY_BITRATE_KBPS,
             );
@@ -1085,9 +1155,7 @@ impl MediaBridge {
             None
         };
         tracing::info!(
-            "VIDEO TX starting: my_id={my_id} {}x{}@{} ({} kbps, abr={}, lossy={} q={}) simulcast_low={} codec={active_codec:?} backend='{active_backend}'",
-            cfg.width,
-            cfg.height,
+            "VIDEO TX starting: my_id={my_id} src={src_w}x{src_h} -> enc={enc_w}x{enc_h}@{} ({} kbps, abr={}, lossy={} q={}) simulcast_low={} ({low_w}x{low_h}) codec={active_codec:?} backend='{active_backend}'",
             cfg.fps,
             cfg.bitrate_kbps,
             cfg.adaptive_bitrate,
@@ -1099,7 +1167,7 @@ impl MediaBridge {
         {
             let mut rb = self.replay.lock();
             rb.clear();
-            rb.set_dimensions(cfg.width, cfg.height);
+            rb.set_dimensions(enc_w, enc_h);
         }
         let initial_bitrate_kbps = if cfg.lossy_encoding {
             // Lossy mode starts slightly leaner while letting ABR scale up to ceiling if clear.
@@ -1162,9 +1230,13 @@ impl MediaBridge {
                 let mut abr_stable_since = Instant::now();
 
                 while !enc_stop.load(Ordering::Relaxed) {
-                    let Ok(frame) = cap_rx.recv_timeout(Duration::from_millis(20)) else {
+                    let Ok(mut frame) = cap_rx.recv_timeout(Duration::from_millis(20)) else {
                         continue;
                     };
+                    // Drain any older queued frame so encoder ALWAYS processes the freshest screen capture!
+                    while let Ok(newer) = cap_rx.try_recv() {
+                        frame = newer;
+                    }
                     tx_cap_frames += 1;
                     // Force a clean keyframe on viewer request OR every 2 seconds so late joiners
                     // and brief UDP drops always recover in <=2s!
@@ -1250,15 +1322,20 @@ impl MediaBridge {
                                 e2ee_video.as_ref(),
                             ) {
                                 for dg in frags {
-                                    tx_frags_sent += 1;
-                                    let _ = dgram_tx.send(dg);
+                                    if dgram_tx.send_video(dg) {
+                                        tx_frags_sent += 1;
+                                    } else if !ep.is_keyframe {
+                                        // Link saturated: abort sending remaining fragments of this non-keyframe
+                                        // to prevent wasted bandwidth & keep latency sub-second!
+                                        break;
+                                    }
                                 }
                             }
                             frame_id = frame_id.wrapping_add(1);
                         }
                     }
 
-                    // 2. Optional 480p Saver simulcast layer (only when explicitly enabled by streamer).
+                    // 2. Optional 480p Saver simulcast layer (aspect-ratio preserved!).
                     if let Some(le) = low_encoder.as_mut() {
                         if last_low_send.elapsed() >= low_interval {
                             last_low_send = Instant::now();
@@ -1271,15 +1348,10 @@ impl MediaBridge {
                                 &frame.rgba,
                                 frame.width as usize,
                                 frame.height as usize,
-                                SERVER_RELAY_MAX_WIDTH as usize,
-                                SERVER_RELAY_MAX_HEIGHT as usize,
+                                low_w as usize,
+                                low_h as usize,
                             );
-                            if let Ok(lpkts) = le.encode(
-                                &scaled,
-                                SERVER_RELAY_MAX_WIDTH,
-                                SERVER_RELAY_MAX_HEIGHT,
-                                need_low_key,
-                            ) {
+                            if let Ok(lpkts) = le.encode(&scaled, low_w, low_h, need_low_key) {
                                 for ep in lpkts {
                                     tx_low_pkts += 1;
                                     let ts_us = start_inst.elapsed().as_micros() as u64;
@@ -1295,8 +1367,11 @@ impl MediaBridge {
                                         e2ee_video.as_ref(),
                                     ) {
                                         for dg in frags {
-                                            tx_frags_sent += 1;
-                                            let _ = dgram_tx.send(dg);
+                                            if dgram_tx.send_video(dg) {
+                                                tx_frags_sent += 1;
+                                            } else if !ep.is_keyframe {
+                                                break;
+                                            }
                                         }
                                     }
                                     frame_id = frame_id.wrapping_add(1);
@@ -1315,11 +1390,12 @@ impl MediaBridge {
                         win_bytes = 0;
                     }
 
-                    // Real-time Adaptive Bitrate (ABR) evaluation every 1.5s based on QUIC RTT spikes & viewer drops.
-                    if abr_enabled && abr_last_eval.elapsed() >= Duration::from_millis(1500) {
+                    // Real-time Adaptive Bitrate (ABR) evaluation every 1.2s based on QUIC TX drops, RTT spikes & viewer drops.
+                    if abr_enabled && abr_last_eval.elapsed() >= Duration::from_millis(1200) {
                         abr_last_eval = Instant::now();
                         let cur_rtt = replay_rt.live_rtt_tenths_ms.load(Ordering::Relaxed) as f32 / 10.0;
                         let nacks = replay_rt.viewer_nack_count.swap(0, Ordering::Relaxed);
+                        let tx_drops = dgram_tx.take_video_drops();
                         if cur_rtt > 1.0 {
                             if abr_baseline_rtt <= 1.0 || cur_rtt < abr_baseline_rtt {
                                 abr_baseline_rtt = cur_rtt;
@@ -1329,13 +1405,15 @@ impl MediaBridge {
                             }
                         }
                         let rtt_congested = abr_baseline_rtt > 1.0
-                            && cur_rtt > (abr_baseline_rtt * 1.65 + 25.0);
-                        let next_kbps = if rtt_congested || nacks >= 3 {
+                            && cur_rtt > (abr_baseline_rtt * 1.55 + 22.0);
+                        let next_kbps = if tx_drops >= 6 || rtt_congested || nacks >= 2 {
                             abr_stable_since = Instant::now();
-                            ((abr_cur_kbps as f32 * 0.75).round() as u32).max(abr_floor_kbps)
+                            let factor = if tx_drops >= 25 { 0.65 } else { 0.75 };
+                            ((abr_cur_kbps as f32 * factor).round() as u32).max(abr_floor_kbps)
                         } else if abr_cur_kbps < abr_ceiling_kbps
                             && abr_stable_since.elapsed() >= Duration::from_secs(3)
                             && nacks == 0
+                            && tx_drops == 0
                             && (abr_baseline_rtt <= 1.0 || cur_rtt < abr_baseline_rtt * 1.25 + 12.0)
                         {
                             ((abr_cur_kbps as f32 * 1.12).round() as u32).min(abr_ceiling_kbps)
@@ -1344,7 +1422,7 @@ impl MediaBridge {
                         };
                         if next_kbps != abr_cur_kbps {
                             tracing::info!(
-                                "VIDEO ABR adjust: {} -> {} kbps (rtt={:.1}ms base={:.1}ms nacks={nacks})",
+                                "VIDEO ABR adjust: {} -> {} kbps (rtt={:.1}ms base={:.1}ms nacks={nacks} tx_drops={tx_drops})",
                                 abr_cur_kbps,
                                 next_kbps,
                                 cur_rtt,
@@ -1380,22 +1458,34 @@ impl MediaBridge {
                 .unwrap_or(0),
             CaptureSource::Monitor(_) => 0,
         };
-        let clip_pid = if clip_audio.prefers_app_only() {
-            window_pid
+        let stream_loopback_mode = if window_pid > 0 {
+            LoopbackMode::IncludeProcess(window_pid)
         } else {
-            0 // 0 = whole Windows desktop render loopback
+            // CRITICAL: For full-monitor streams, exclude Killa Kiwi's own process tree so friends
+            // NEVER hear themselves echoed back inside your stream audio!
+            LoopbackMode::ExcludeSelf
         };
-        let share_loopback_for_clip = cfg.capture_app_audio && (window_pid == clip_pid);
+        let clip_loopback_mode = if clip_audio.prefers_app_only() && window_pid > 0 {
+            LoopbackMode::IncludeProcess(window_pid)
+        } else {
+            LoopbackMode::WholeDesktop
+        };
+        let share_loopback_for_clip = cfg.capture_app_audio && (stream_loopback_mode == clip_loopback_mode);
 
         let replay_a_rt = self.runtime.clone();
-        // Per-app WASAPI game audio loopback (streams ONLY the game, never echoing friends!).
+        // Per-app / self-excluded WASAPI game audio loopback (streams game/music audio, NEVER echoing friends!).
         if cfg.capture_app_audio {
-            let (pcm_tx, pcm_rx) = bounded::<Vec<f32>>(64);
-            if let Ok(cap) = AppAudioCapture::start(window_pid, pcm_tx) {
+            let (pcm_tx, pcm_rx) = bounded::<Vec<f32>>(32);
+            if let Ok(cap) = AppAudioCapture::start_with_mode(stream_loopback_mode, pcm_tx) {
                 self.app_audio_capture = Some(cap);
                 let stop_a = Arc::new(AtomicBool::new(false));
                 self.app_audio_stop = stop_a.clone();
-                let dgram_a = self.outgoing_dgram_tx.clone();
+                let dgram_a = self
+                    .runtime
+                    .outgoing_dgram_tx
+                    .read()
+                    .clone()
+                    .unwrap_or_else(|| self.outgoing_dgram_tx.clone());
                 let app_br = cfg.app_audio_bitrate_kbps;
                 let replay_a = self.replay.clone();
                 let rt_a = replay_a_rt.clone();
@@ -1410,10 +1500,15 @@ impl MediaBridge {
                         let mut acc = Vec::<f32>::with_capacity(4800);
                         let mut fid = aid_base;
                         while !stop_a.load(Ordering::Relaxed) {
-                            let Ok(chunk) = pcm_rx.recv_timeout(Duration::from_millis(25)) else {
+                            let Ok(chunk) = pcm_rx.recv_timeout(Duration::from_millis(20)) else {
                                 continue;
                             };
                             acc.extend(chunk);
+                            // Cap stream audio accumulator to 120ms so it never drifts behind video!
+                            if acc.len() > 11_520 {
+                                let drop_n = (acc.len() - 3_840) & !1;
+                                acc.drain(0..drop_n);
+                            }
                             while acc.len() >= 960 {
                                 let frame: Vec<f32> = acc.drain(0..960).collect();
                                 if let Ok(opus) = enc.encode(&frame) {
@@ -1447,7 +1542,8 @@ impl MediaBridge {
                                     } else {
                                         encode_datagram(&header, &opus)
                                     };
-                                    let _ = dgram_a.send(dg);
+                                    // Send on high-priority AUDIO channel so video bursts NEVER jitter stream audio!
+                                    dgram_a.send_audio(dg);
                                 }
                             }
                         }
@@ -1459,7 +1555,7 @@ impl MediaBridge {
         // (runs whenever replay clips are enabled and not already shared with the stream loopback above).
         if !share_loopback_for_clip && self.runtime.replay_enabled.load(Ordering::Relaxed) {
             let (pcm_tx, pcm_rx) = bounded::<Vec<f32>>(64);
-            if let Ok(cap) = AppAudioCapture::start(clip_pid, pcm_tx) {
+            if let Ok(cap) = AppAudioCapture::start_with_mode(clip_loopback_mode, pcm_tx) {
                 self.clip_audio_capture = Some(cap);
                 let stop_c = Arc::new(AtomicBool::new(false));
                 self.clip_audio_stop = stop_c.clone();

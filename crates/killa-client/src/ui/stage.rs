@@ -5,7 +5,28 @@ use egui::{
 use killa_protocol::{ClientMsg, UserId};
 
 use crate::app::KillaApp;
-use crate::theme::{card_shadow, icon_button, paint_icon, pill_badge, segmented_button, segmented_pill_frame, UiIcon};
+use crate::theme::{
+    card_shadow, draw_avatar_styled, icon_button, paint_icon, pill_badge, segmented_button,
+    segmented_pill_frame, UiIcon,
+};
+
+/// Compute a centered, strictly aspect-ratio-preserving rect inside `container` for a video texture.
+/// Prevents stretching 16:9, 21:9 ultrawide, 16:10, 4:3, portrait, or resized window streams!
+fn fit_aspect_rect(container: Rect, tex_size: Vec2) -> Rect {
+    if tex_size.x <= 0.0
+        || tex_size.y <= 0.0
+        || container.width() <= 0.0
+        || container.height() <= 0.0
+    {
+        return container;
+    }
+    let scale = (container.width() / tex_size.x).min(container.height() / tex_size.y);
+    let sz = Vec2::new(
+        (tex_size.x * scale).max(1.0),
+        (tex_size.y * scale).max(1.0),
+    );
+    Rect::from_center_size(container.center(), sz)
+}
 
 pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
     let pal = app.palette();
@@ -49,21 +70,113 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     if streamers.is_empty() {
         let in_vc = app.my_voice_channel.is_some();
+        let active_call = app.active_private_call.clone();
         let card_w = 460.0_f32.min((ui.available_width() - 32.0).max(280.0));
-        let top_pad = ((ui.available_height() - 260.0) * 0.42).max(24.0);
+        let top_pad = ((ui.available_height() - 280.0) * 0.42).max(24.0);
         let left_pad = ((ui.available_width() - card_w) * 0.5).max(0.0);
         ui.add_space(top_pad);
+        let mut hangup_clicked = false;
         ui.horizontal(|ui| {
             ui.add_space(left_pad);
             egui::Frame::new()
                 .fill(pal.panel)
-                .stroke(Stroke::new(1.0, pal.border))
+                .stroke(Stroke::new(
+                    1.0,
+                    if active_call.is_some() {
+                        pal.accent.gamma_multiply(0.65)
+                    } else {
+                        pal.border
+                    },
+                ))
                 .corner_radius(CornerRadius::same(16))
                 .shadow(card_shadow(&pal))
                 .inner_margin(Margin::same(32))
                 .show(ui, |ui| {
                     ui.set_width(card_w - 64.0);
                     ui.vertical_centered(|ui| {
+                        if let Some(ref call) = active_call {
+                            let peer_info =
+                                app.users.iter().find(|u| u.id == call.peer_user_id).cloned();
+                            let (ac, av, cos, spk) = peer_info
+                                .map(|u| {
+                                    (u.accent_color, u.avatar_b64, u.avatar_cosmetic, u.speaking)
+                                })
+                                .unwrap_or((
+                                    [148, 200, 62],
+                                    None,
+                                    killa_protocol::AvatarCosmetic::None,
+                                    false,
+                                ));
+                            let elapsed = call.connected_at.elapsed().as_secs();
+                            let mm = elapsed / 60;
+                            let ss = elapsed % 60;
+                            draw_avatar_styled(
+                                ui,
+                                &call.peer_name,
+                                ac,
+                                av.as_deref(),
+                                cos,
+                                30.0,
+                                spk,
+                                Some(killa_protocol::PresenceStatus::Online),
+                                pal.panel,
+                                &pal,
+                            );
+                            ui.add_space(12.0);
+                            pill_badge(
+                                ui,
+                                &format!("PRIVATE CALL · {mm:02}:{ss:02}"),
+                                pal.accent_soft,
+                                pal.accent,
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(&call.peer_name)
+                                    .size(21.0)
+                                    .strong()
+                                    .color(pal.text),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "End-to-end encrypted 1-on-1 voice & 120 FPS screen share. Only you two can hear or view this call.",
+                                )
+                                .size(12.0)
+                                .color(pal.text_dim),
+                            );
+                            ui.add_space(18.0);
+                            ui.horizontal(|ui| {
+                                let share_btn = egui::Button::new(
+                                    RichText::new("Share Screen (120 FPS)")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if pal.is_light { Color32::WHITE } else { pal.bg }),
+                                )
+                                .fill(pal.accent)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(190.0, 38.0));
+                                if ui.add(share_btn).clicked() {
+                                    app.toggle_streaming();
+                                }
+                                ui.add_space(8.0);
+                                let end_btn = egui::Button::new(
+                                    RichText::new("Hang Up")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(pal.crimson)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(10))
+                                .min_size(Vec2::new(110.0, 38.0));
+                                if ui.add(end_btn).clicked() {
+                                    hangup_clicked = true;
+                                }
+                            });
+                            return;
+                        }
+
                         let (emblem_r, _) =
                             ui.allocate_exact_size(Vec2::splat(62.0), Sense::hover());
                         ui.painter()
@@ -97,7 +210,7 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                                 RichText::new(if in_vc {
                                     "Start sharing your screen or game window with hardware GPU encoding and adaptive bitrate."
                                 } else {
-                                    "Join a voice channel from the sidebar to watch active streams or share your screen."
+                                    "Join a voice channel from the sidebar, or click Call next to a friend for a private 1-on-1 call."
                                 })
                                 .size(12.5)
                                 .color(pal.text_dim),
@@ -125,29 +238,63 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                     });
                 });
         });
+        if hangup_clicked {
+            app.hang_up_private_call();
+        }
         return;
     }
 
     // Modern Stage header toolbar
+    let mut header_hangup = false;
     ui.horizontal(|ui| {
         let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
         ui.painter()
             .circle_filled(dot_r.center(), 5.0, pal.crimson.gamma_multiply(0.35));
         ui.painter()
             .circle_filled(dot_r.center(), 3.2, pal.crimson);
-        ui.label(
-            RichText::new("LIVE STAGE")
-                .strong()
-                .size(13.0)
-                .color(pal.text),
-        );
-        pill_badge(
-            ui,
-            &format!("{}", streamers.len()),
-            pal.crimson_soft,
-            pal.crimson,
-        );
+        if let Some(ref call) = app.active_private_call {
+            let elapsed = call.connected_at.elapsed().as_secs();
+            ui.label(
+                RichText::new(format!("PRIVATE CALL · {}", call.peer_name))
+                    .strong()
+                    .size(13.0)
+                    .color(pal.text),
+            );
+            pill_badge(
+                ui,
+                &format!("{:02}:{:02}", elapsed / 60, elapsed % 60),
+                pal.accent_soft,
+                pal.accent,
+            );
+        } else {
+            ui.label(
+                RichText::new("LIVE STAGE")
+                    .strong()
+                    .size(13.0)
+                    .color(pal.text),
+            );
+            pill_badge(
+                ui,
+                &format!("{}", streamers.len()),
+                pal.crimson_soft,
+                pal.crimson,
+            );
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if app.active_private_call.is_some() {
+                let end_btn = egui::Button::new(
+                    RichText::new("Hang Up")
+                        .size(11.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(pal.crimson)
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(255));
+                if ui.add(end_btn).clicked() {
+                    header_hangup = true;
+                }
+            }
             let hk_lbl = app.hotkeys.save_clip.display_label();
             let clip_text = if !app.replay_clips_enabled {
                 "Replay Clips Off".to_string()
@@ -189,6 +336,10 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
             }
         });
     });
+    if header_hangup {
+        app.hang_up_private_call();
+        return;
+    }
     ui.add_space(6.0);
 
     let display_list: Vec<_> = if let Some(foc) = app.focused_stream {
@@ -245,19 +396,24 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui, ctx: &egui::Context) {
                             let video_h = (inner_h - ctrl_reserve).max(110.0);
                             let video_sz = Vec2::new(inner_w, video_h);
 
-                            // Theater video surface with floating translucent overlay pills
+                            // Theater video surface with STRICT aspect-ratio preservation (letterbox/pillarbox, zero stretching!)
                             let video_rect = if let Some((_, tex)) = app.video_textures.get(&uid) {
-                                let resp = ui.add(
-                                    egui::Image::new((tex.id(), video_sz))
-                                        .fit_to_exact_size(video_sz)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .sense(Sense::click()),
+                                let (canvas_rect, resp) =
+                                    ui.allocate_exact_size(video_sz, Sense::click());
+                                ui.painter().rect_filled(
+                                    canvas_rect,
+                                    CornerRadius::same(8),
+                                    Color32::from_rgb(8, 10, 11),
                                 );
+                                let draw_rect = fit_aspect_rect(canvas_rect, tex.resolution_vec2());
+                                egui::Image::new((tex.id(), draw_rect.size()))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .paint_at(ui, draw_rect);
                                 if resp.clicked() {
                                     app.focused_stream = if is_focused { None } else { Some(uid) };
                                     app.sync_auto_layer_subscriptions();
                                 }
-                                resp.rect
+                                canvas_rect
                             } else {
                                 let (rect, resp) =
                                     ui.allocate_exact_size(video_sz, Sense::click());
@@ -607,7 +763,14 @@ pub fn render_pip_viewports(app: &mut KillaApp, ctx: &egui::Context) {
                 .show(vui, |ui| {
                     let sz = ui.available_size();
                     if let Some((_, tex)) = app.video_textures.get(&uid) {
-                        ui.add(egui::Image::new((tex.id(), sz)).fit_to_exact_size(sz));
+                        let (canvas_rect, _) = ui.allocate_exact_size(sz, Sense::hover());
+                        ui.painter().rect_filled(
+                            canvas_rect,
+                            CornerRadius::ZERO,
+                            Color32::from_rgb(8, 10, 11),
+                        );
+                        let draw_rect = fit_aspect_rect(canvas_rect, tex.resolution_vec2());
+                        egui::Image::new((tex.id(), draw_rect.size())).paint_at(ui, draw_rect);
                     } else {
                         ui.centered_and_justified(|ui| {
                             ui.label(

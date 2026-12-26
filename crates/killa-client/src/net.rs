@@ -2,8 +2,8 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use killa_protocol::{
-    sha256_bytes, BlobStreamReq, BlobStreamResp, ClientMsg, InviteLink, RoomCipher, ServerMsg,
-    QUIC_ALPN,
+    sha256_bytes, BlobStreamReq, BlobStreamResp, ClientMsg, InviteLink, PacketKind, RoomCipher,
+    ServerMsg, QUIC_ALPN,
 };
 use quinn::{congestion, ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -11,6 +11,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -134,10 +135,71 @@ pub enum NetEvent {
     Toast(String),
 }
 
+/// Separated outgoing media datagram channels:
+/// - `audio_tx` (Voice + Stream Audio) has strict priority and 64 KiB reserved QUIC send headroom.
+/// - `video_tx` is bounded so congested uplinks drop excess video frames immediately (zero 30s bufferbloat!).
+#[derive(Clone)]
+pub struct OutgoingDgramChannels {
+    pub audio_tx: tokio::sync::mpsc::Sender<Bytes>,
+    pub video_tx: tokio::sync::mpsc::Sender<Bytes>,
+    pub tx_video_drops: Arc<AtomicU32>,
+}
+
+impl OutgoingDgramChannels {
+    pub fn dummy() -> Self {
+        let (audio_tx, _) = tokio::sync::mpsc::channel(16);
+        let (video_tx, _) = tokio::sync::mpsc::channel(16);
+        Self {
+            audio_tx,
+            video_tx,
+            tx_video_drops: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    #[inline]
+    pub fn send_audio(&self, data: Bytes) {
+        let _ = self.audio_tx.try_send(data);
+    }
+
+    /// Non-blocking video send; returns `false` if the bounded video queue is saturated.
+    #[inline]
+    pub fn send_video(&self, data: Bytes) -> bool {
+        if self.video_tx.try_send(data).is_ok() {
+            true
+        } else {
+            self.tx_video_drops.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    #[inline]
+    pub fn take_video_drops(&self) -> u32 {
+        self.tx_video_drops.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// Separated incoming media datagram router so heavy video decoding NEVER stalls or jitters audio!
+#[derive(Clone)]
+pub struct IncomingDgramRouter {
+    pub audio_tx: Sender<Bytes>,
+    pub video_tx: Sender<Bytes>,
+}
+
+impl IncomingDgramRouter {
+    #[inline]
+    pub fn route(&self, dg: Bytes) {
+        if dg.first().copied() == Some(PacketKind::VideoFragment as u8) {
+            let _ = self.video_tx.try_send(dg);
+        } else {
+            let _ = self.audio_tx.try_send(dg);
+        }
+    }
+}
+
 pub struct NetHandle {
     pub cmd_tx: Sender<NetCommand>,
     pub ev_rx: Receiver<NetEvent>,
-    pub dgram_tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    pub dgram_tx: OutgoingDgramChannels,
 }
 
 impl NetHandle {
@@ -147,7 +209,7 @@ impl NetHandle {
 
     #[allow(dead_code)]
     pub fn send_dgram(&self, data: Bytes) {
-        let _ = self.dgram_tx.send(data);
+        self.dgram_tx.send_audio(data);
     }
 }
 
@@ -173,8 +235,10 @@ pub fn build_pinned_client_config(cert_pin: [u8; 32]) -> Result<ClientConfig> {
     transport.mtu_discovery_config(None);
     transport.keep_alive_interval(Some(Duration::from_secs(4)));
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-    transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
-    transport.datagram_send_buffer_size(8 * 1024 * 1024);
+    // Strictly bounded datagram buffers (256 KiB send / 512 KiB recv) so saturated uplinks
+    // NEVER queue 30+ seconds of stale video & voice packets!
+    transport.datagram_receive_buffer_size(Some(512 * 1024));
+    transport.datagram_send_buffer_size(256 * 1024);
     transport.send_window(32 * 1024 * 1024);
     transport.receive_window((16 * 1024 * 1024u32).into());
     transport.stream_receive_window((8 * 1024 * 1024u32).into());
@@ -183,16 +247,23 @@ pub fn build_pinned_client_config(cert_pin: [u8; 32]) -> Result<ClientConfig> {
     Ok(client_cfg)
 }
 
-/// Spawn a pure QUIC SFU client with SHA-256 certificate pinning and background media datagram I/O.
+/// Spawn a pure QUIC SFU client with SHA-256 certificate pinning and prioritized media datagram I/O.
 pub fn spawn_client(
     rt: &tokio::runtime::Handle,
     invite: InviteLink,
     initial_msg: ClientMsg,
-    in_dgram_tx: Sender<Bytes>,
+    in_router: IncomingDgramRouter,
 ) -> NetHandle {
     let (cmd_tx, cmd_rx) = unbounded::<NetCommand>();
     let (ev_tx, ev_rx) = unbounded::<NetEvent>();
-    let (dgram_tx, mut dgram_rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<Bytes>(128);
+    let (video_tx, mut video_rx) = tokio::sync::mpsc::channel::<Bytes>(64);
+    let tx_video_drops = Arc::new(AtomicU32::new(0));
+    let dgram_tx = OutgoingDgramChannels {
+        audio_tx,
+        video_tx,
+        tx_video_drops: tx_video_drops.clone(),
+    };
 
     rt.spawn(async move {
         let addr_str = format!("{}:{}", invite.host, invite.port);
@@ -297,25 +368,51 @@ pub fn spawn_client(
             }
         });
 
-        // Server datagram reader -> pushes straight to background media RX thread (works while minimized!).
-        let in_d = in_dgram_tx.clone();
+        // Server datagram reader -> separates Audio vs Video immediately so decoding never delays voice!
+        let in_r = in_router.clone();
         let dg_conn_r = conn.clone();
         let dg_read_task = tokio::spawn(async move {
             loop {
                 match dg_conn_r.read_datagram().await {
-                    Ok(dg) => {
-                        let _ = in_d.try_send(dg);
-                    }
+                    Ok(dg) => in_r.route(dg),
                     Err(_) => break,
                 }
             }
         });
 
-        // Outgoing media sender -> directly to QUIC SFU server!
-        let dg_conn_w = conn.clone();
-        let dg_write_task = tokio::spawn(async move {
-            while let Some(dg) = dgram_rx.recv().await {
-                let _ = dg_conn_w.send_datagram(dg);
+        // High-priority Audio writer (Voice + Stream Audio) — NEVER blocked behind video bursts!
+        let dg_conn_a = conn.clone();
+        let dg_audio_write_task = tokio::spawn(async move {
+            while let Some(dg) = audio_rx.recv().await {
+                let _ = dg_conn_a.send_datagram(dg);
+            }
+        });
+
+        // Bounded Video writer — reserves 64 KiB of QUIC send buffer strictly for Audio, and drops
+        // congested video fragments (feeding ABR) instead of building a 30-second backlog!
+        let dg_conn_v = conn.clone();
+        let v_drops = tx_video_drops.clone();
+        let dg_video_write_task = tokio::spawn(async move {
+            const AUDIO_HEADROOM_BYTES: usize = 64 * 1024;
+            while let Some(dg) = video_rx.recv().await {
+                let need = dg.len() + AUDIO_HEADROOM_BYTES;
+                if dg_conn_v.datagram_send_buffer_space() >= need {
+                    let _ = dg_conn_v.send_datagram(dg);
+                } else {
+                    // Brief pacing wait (up to 12ms) to smooth micro-bursts without letting delay accumulate.
+                    let mut sent = false;
+                    for _ in 0..6 {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        if dg_conn_v.datagram_send_buffer_space() >= need {
+                            let _ = dg_conn_v.send_datagram(dg);
+                            sent = true;
+                            break;
+                        }
+                    }
+                    if !sent {
+                        v_drops.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
             }
         });
 
@@ -443,7 +540,8 @@ pub fn spawn_client(
         read_task.abort();
         write_task.abort();
         dg_read_task.abort();
-        dg_write_task.abort();
+        dg_audio_write_task.abort();
+        dg_video_write_task.abort();
         conn.close(0u32.into(), b"bye");
     });
 

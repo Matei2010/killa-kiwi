@@ -552,6 +552,149 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                 .max_height(scroll_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // Active or Outgoing Private 1-on-1 Call banner
+                    if let Some(call) = app.active_private_call.clone() {
+                        let elapsed = call.connected_at.elapsed().as_secs();
+                        let mm = elapsed / 60;
+                        let ss = elapsed % 60;
+                        let peer_info = app.users.iter().find(|u| u.id == call.peer_user_id).cloned();
+                        let mut hangup = false;
+                        let mut goto_stage = false;
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.7)))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("PRIVATE CALL")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(pal.accent),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!("{mm:02}:{ss:02}"))
+                                                    .size(10.0)
+                                                    .color(pal.text_dim),
+                                            );
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let (ac, av, cos, spk) = peer_info
+                                        .map(|u| (u.accent_color, u.avatar_b64, u.avatar_cosmetic, u.speaking))
+                                        .unwrap_or(([148, 200, 62], None, killa_protocol::AvatarCosmetic::None, false));
+                                    draw_avatar_styled(
+                                        ui,
+                                        &call.peer_name,
+                                        ac,
+                                        av.as_deref(),
+                                        cos,
+                                        11.0,
+                                        spk,
+                                        Some(PresenceStatus::Online),
+                                        pal.card,
+                                        &pal,
+                                    );
+                                    ui.label(
+                                        RichText::new(truncate_chars(&call.peer_name, 15))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.text),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let stage_btn = egui::Button::new(
+                                        RichText::new("Stage").size(10.5).color(pal.text),
+                                    )
+                                    .fill(pal.panel)
+                                    .stroke(Stroke::new(1.0, pal.border))
+                                    .corner_radius(CornerRadius::same(6));
+                                    if ui.add(stage_btn).clicked() {
+                                        goto_stage = true;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let end_btn = egui::Button::new(
+                                                RichText::new("Hang Up")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(pal.crimson)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui.add(end_btn).clicked() {
+                                                hangup = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        if goto_stage {
+                            app.active_tab = AppTab::Stage;
+                        }
+                        if hangup {
+                            app.hang_up_private_call();
+                        }
+                        ui.add_space(10.0);
+                    } else if let Some(out) = app.outgoing_call.clone() {
+                        let mut cancel = false;
+                        egui::Frame::new()
+                            .fill(pal.card)
+                            .stroke(Stroke::new(1.0, pal.border_strong))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.label(
+                                            RichText::new("CALLING...")
+                                                .size(9.5)
+                                                .strong()
+                                                .color(pal.accent),
+                                        );
+                                        ui.label(
+                                            RichText::new(truncate_chars(&out.target_name, 16))
+                                                .size(12.0)
+                                                .strong()
+                                                .color(pal.text),
+                                        );
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let c_btn = egui::Button::new(
+                                                RichText::new("Cancel")
+                                                    .size(10.5)
+                                                    .color(pal.crimson),
+                                            )
+                                            .fill(pal.crimson_soft)
+                                            .stroke(Stroke::new(1.0, pal.crimson.gamma_multiply(0.5)))
+                                            .corner_radius(CornerRadius::same(6));
+                                            if ui.add(c_btn).clicked() {
+                                                cancel = true;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        if cancel {
+                            app.cancel_outgoing_call();
+                        }
+                        ui.add_space(10.0);
+                    }
+
                     // Text channels
                     ui.horizontal(|ui| {
                         ui.label(
@@ -816,7 +959,17 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                 .color(pal.text_dim),
                         );
                         ui.add_space(3.0);
+                        let mut call_target_uid: Option<killa_protocol::UserId> = None;
                         for u in &active_members {
+                            let is_me = Some(u.id) == app.my_user_id;
+                            let in_call_with_u = app
+                                .active_private_call
+                                .as_ref()
+                                .is_some_and(|c| c.peer_user_id == u.id);
+                            let calling_u = app
+                                .outgoing_call
+                                .as_ref()
+                                .is_some_and(|c| c.target_user_id == u.id);
                             ui.horizontal(|ui| {
                                 draw_avatar_styled(
                                     ui,
@@ -834,19 +987,34 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                     ui.spacing_mut().item_spacing.y = 0.0;
                                     let name_resp = ui.selectable_label(
                                         app.selected_peer_for_settings == Some(u.id),
-                                        RichText::new(&u.name).size(12.0).color(pal.text),
+                                        RichText::new(truncate_chars(&u.name, 14)).size(12.0).color(pal.text),
                                     );
-                                    if name_resp.clicked() && u.id != app.my_user_id.unwrap_or(0) {
+                                    if name_resp.clicked() && !is_me {
                                         app.selected_peer_for_settings = Some(u.id);
                                         app.active_tab = AppTab::Settings;
                                         app.settings_tab =
                                             crate::ui::settings::SettingsTab::Participants;
                                     }
+                                    if !is_me {
+                                        name_resp.context_menu(|ui| {
+                                            if ui.button("Start Private Call").clicked() {
+                                                call_target_uid = Some(u.id);
+                                                ui.close();
+                                            }
+                                            if ui.button("Audio & Volume Settings").clicked() {
+                                                app.selected_peer_for_settings = Some(u.id);
+                                                app.active_tab = AppTab::Settings;
+                                                app.settings_tab =
+                                                    crate::ui::settings::SettingsTab::Participants;
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                     if let Some((act_txt, act_col)) =
                                         format_activity_line(&u.activity, &u.custom_status)
                                     {
                                         ui.label(
-                                            RichText::new(truncate_chars(&act_txt, 24))
+                                            RichText::new(truncate_chars(&act_txt, 18))
                                                 .size(9.5)
                                                 .color(act_col),
                                         );
@@ -858,8 +1026,59 @@ pub fn show(app: &mut KillaApp, ui: &mut egui::Ui) {
                                         );
                                     }
                                 });
+                                if !is_me && u.presence != PresenceStatus::DoNotDisturb {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            let lbl = if in_call_with_u {
+                                                "In Call"
+                                            } else if calling_u {
+                                                "..."
+                                            } else {
+                                                "Call"
+                                            };
+                                            let btn = egui::Button::new(
+                                                RichText::new(lbl).size(10.0).color(
+                                                    if in_call_with_u {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.text_dim
+                                                    },
+                                                ),
+                                            )
+                                            .fill(if in_call_with_u {
+                                                pal.accent_soft
+                                            } else {
+                                                pal.card
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0,
+                                                if in_call_with_u {
+                                                    pal.accent
+                                                } else {
+                                                    pal.border
+                                                },
+                                            ))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(Vec2::new(36.0, 20.0));
+                                            if ui
+                                                .add_enabled(!in_call_with_u && !calling_u, btn)
+                                                .on_hover_text(format!(
+                                                    "Start private 1-on-1 call with {}",
+                                                    u.name
+                                                ))
+                                                .clicked()
+                                            {
+                                                call_target_uid = Some(u.id);
+                                            }
+                                        },
+                                    );
+                                }
                             });
                             ui.add_space(2.0);
+                        }
+                        if let Some(uid) = call_target_uid {
+                            app.start_private_call(uid);
                         }
                     }
 

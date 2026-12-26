@@ -60,13 +60,16 @@ pub fn load_or_generate_tls(data_dir: &Path) -> Result<ServerTlsMaterial> {
     let mut server_config = ServerConfig::with_crypto(Arc::new(quic_crypto));
 
     let mut transport = TransportConfig::default();
+    transport.initial_mtu(1200);
+    transport.mtu_discovery_config(None);
     transport.max_concurrent_bidi_streams(64u32.into());
     transport.max_concurrent_uni_streams(64u32.into());
     transport.keep_alive_interval(Some(Duration::from_secs(4)));
     transport.max_idle_timeout(Some(Duration::from_secs(30).try_into()?));
-    // Large buffers for multiple concurrent 120fps streams.
-    transport.datagram_receive_buffer_size(Some(8 * 1024 * 1024));
-    transport.datagram_send_buffer_size(8 * 1024 * 1024);
+    // Strictly bounded datagram buffers (256 KiB send / 512 KiB recv) so congested links drop
+    // stale video frames immediately instead of building a multi-second bufferbloat backlog!
+    transport.datagram_receive_buffer_size(Some(512 * 1024));
+    transport.datagram_send_buffer_size(256 * 1024);
     transport.send_window(32 * 1024 * 1024);
     transport.receive_window((16 * 1024 * 1024u32).into());
     transport.stream_receive_window((8 * 1024 * 1024u32).into());

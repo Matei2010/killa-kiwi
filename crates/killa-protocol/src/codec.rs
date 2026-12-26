@@ -344,6 +344,9 @@ pub struct AudioSenderConfig {
     pub vad_threshold: f32,
     pub input_gain: f32,
     pub dual_saver_layer: bool,
+    /// Real-time Acoustic Echo Cancellation (removes speaker/headset playback leaking into mic).
+    #[serde(default = "default_true")]
+    pub echo_cancellation: bool,
 }
 
 impl Default for AudioSenderConfig {
@@ -362,6 +365,7 @@ impl Default for AudioSenderConfig {
             vad_threshold: 0.35,
             input_gain: 1.0,
             dual_saver_layer: false,
+            echo_cancellation: true,
         }
     }
 }

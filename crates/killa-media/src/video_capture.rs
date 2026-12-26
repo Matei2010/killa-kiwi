@@ -102,7 +102,7 @@ impl Drop for ScreenCapturer {
 #[cfg(windows)]
 mod win {
     use super::*;
-    use crate::killa_raw::{bgra_to_rgba, scale_rgba};
+    use crate::killa_raw::{bgra_to_rgba, scale_rgba_fit_letterbox};
     use windows::core::Interface;
     use windows::Win32::Foundation::{HWND, POINT, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
@@ -274,19 +274,23 @@ mod win {
         }
 
         /// Composite the live Windows mouse cursor onto `frame_rgba` (`out_w` x `out_h`)
-        /// given the source capture region's top-left screen coordinates `(src_left, src_top)`
-        /// and native size `(src_w, src_h)`.
+        /// within the aspect-preserved sub-rect `(dst_off_x, dst_off_y, dst_fit_w, dst_fit_h)`.
+        #[allow(clippy::too_many_arguments)]
         fn composite_onto_rgba(
             &mut self,
             frame_rgba: &mut [u8],
             out_w: u32,
             out_h: u32,
+            dst_off_x: u32,
+            dst_off_y: u32,
+            dst_fit_w: u32,
+            dst_fit_h: u32,
             src_left: i32,
             src_top: i32,
             src_w: u32,
             src_h: u32,
         ) {
-            if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 {
+            if src_w == 0 || src_h == 0 || out_w == 0 || out_h == 0 || dst_fit_w == 0 || dst_fit_h == 0 {
                 return;
             }
             unsafe {
@@ -327,10 +331,10 @@ mod win {
                     return;
                 }
 
-                let sx = out_w as f32 / src_w as f32;
-                let sy = out_h as f32 / src_h as f32;
-                let draw_x = ((rel_x - entry.hotspot_x) as f32 * sx).round() as i32;
-                let draw_y = ((rel_y - entry.hotspot_y) as f32 * sy).round() as i32;
+                let sx = dst_fit_w as f32 / src_w as f32;
+                let sy = dst_fit_h as f32 / src_h as f32;
+                let draw_x = dst_off_x as i32 + ((rel_x - entry.hotspot_x) as f32 * sx).round() as i32;
+                let draw_y = dst_off_y as i32 + ((rel_y - entry.hotspot_y) as f32 * sy).round() as i32;
                 let dst_cw = ((entry.w as f32 * sx).round() as i32).max(1);
                 let dst_ch = ((entry.h as f32 * sy).round() as i32).max(1);
 
@@ -596,15 +600,24 @@ mod win {
                     mon_rect.bottom
                 );
                 let mut last_rgba = vec![0u8; (out_w * out_h * 4) as usize];
+                let mut last_fit = (0usize, 0usize, out_w as usize, out_h as usize);
                 let mut raw_rgba = Vec::new();
                 let mut gdi_bgra = Vec::new();
 
                 // Seed frame 0 via GDI BitBlt so even a completely static screen has real pixels immediately!
                 if let Some((gw, gh)) = grab_monitor_gdi_bgra(mon_rect, &mut gdi_bgra) {
                     bgra_to_rgba(&gdi_bgra, &mut raw_rgba);
-                    last_rgba = scale_rgba(&raw_rgba, gw as usize, gh as usize, out_w as usize, out_h as usize);
+                    let (scaled, ox, oy, fw, fh) = scale_rgba_fit_letterbox(
+                        &raw_rgba,
+                        gw as usize,
+                        gh as usize,
+                        out_w as usize,
+                        out_h as usize,
+                    );
+                    last_rgba = scaled;
+                    last_fit = (ox, oy, fw, fh);
                     tracing::info!(
-                        "GDI seed frame captured: {gw}x{gh} -> {out_w}x{out_h}, avg_luma={}",
+                        "GDI seed frame captured: {gw}x{gh} -> {out_w}x{out_h} (fit {fw}x{fh}@{ox},{oy}), avg_luma={}",
                         sample_avg_luma(&last_rgba)
                     );
                 } else {
@@ -643,7 +656,15 @@ mod win {
                             Ok(Some((bgra, w, h))) => {
                                 dxgi_updates += 1;
                                 bgra_to_rgba(&bgra, &mut raw_rgba);
-                                last_rgba = scale_rgba(&raw_rgba, w as usize, h as usize, out_w as usize, out_h as usize);
+                                let (scaled, ox, oy, fw, fh) = scale_rgba_fit_letterbox(
+                                    &raw_rgba,
+                                    w as usize,
+                                    h as usize,
+                                    out_w as usize,
+                                    out_h as usize,
+                                );
+                                last_rgba = scaled;
+                                last_fit = (ox, oy, fw, fh);
                             }
                             Ok(None) => {
                                 dxgi_timeouts += 1;
@@ -660,7 +681,15 @@ mod win {
                         if let Some((gw, gh)) = grab_monitor_gdi_bgra(mon_rect, &mut gdi_bgra) {
                             gdi_grabs += 1;
                             bgra_to_rgba(&gdi_bgra, &mut raw_rgba);
-                            last_rgba = scale_rgba(&raw_rgba, gw as usize, gh as usize, out_w as usize, out_h as usize);
+                            let (scaled, ox, oy, fw, fh) = scale_rgba_fit_letterbox(
+                                &raw_rgba,
+                                gw as usize,
+                                gh as usize,
+                                out_w as usize,
+                                out_h as usize,
+                            );
+                            last_rgba = scaled;
+                            last_fit = (ox, oy, fw, fh);
                         }
                         if last_dxgi_retry.elapsed() >= Duration::from_secs(5) {
                             last_dxgi_retry = Instant::now();
@@ -677,6 +706,10 @@ mod win {
                         &mut frame_rgba,
                         out_w,
                         out_h,
+                        last_fit.0 as u32,
+                        last_fit.1 as u32,
+                        last_fit.2 as u32,
+                        last_fit.3 as u32,
                         mon_rect.left,
                         mon_rect.top,
                         mon_w,
@@ -740,7 +773,13 @@ mod win {
                     if let Some((w, h)) = grab_window_bgra(target, &mut bgra_buf) {
                         ok_grabs += 1;
                         bgra_to_rgba(&bgra_buf, &mut raw_rgba);
-                        let mut scaled = scale_rgba(&raw_rgba, w as usize, h as usize, out_w as usize, out_h as usize);
+                        let (mut scaled, ox, oy, fw, fh) = scale_rgba_fit_letterbox(
+                            &raw_rgba,
+                            w as usize,
+                            h as usize,
+                            out_w as usize,
+                            out_h as usize,
+                        );
                         let mut origin = POINT { x: 0, y: 0 };
                         let mapped_origin = unsafe { ClientToScreen(target, &mut origin).as_bool() };
                         if mapped_origin {
@@ -748,6 +787,10 @@ mod win {
                                 &mut scaled,
                                 out_w,
                                 out_h,
+                                ox as u32,
+                                oy as u32,
+                                fw as u32,
+                                fh as u32,
                                 origin.x,
                                 origin.y,
                                 w,

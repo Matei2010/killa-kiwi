@@ -1,7 +1,7 @@
 use dashmap::DashMap;
 use killa_protocol::{
-    AudioReceiverConfig, OfflineMember, ServerMsg, ServerStats, UserId, UserInfo,
-    VideoReceiverConfig,
+    is_private_call_channel, AudioReceiverConfig, ChannelId, OfflineMember, ServerMsg, ServerStats,
+    UserId, UserInfo, VideoReceiverConfig, PRIVATE_CALL_CHANNEL_BASE,
 };
 use parking_lot::{Mutex, RwLock};
 use quinn::Connection;
@@ -14,6 +14,15 @@ use tokio::sync::mpsc;
 use crate::db::Database;
 use crate::mailer::SmtpConfig;
 use crate::sysmon::HostMonitor;
+
+#[derive(Debug, Clone)]
+pub struct PrivateCall {
+    pub call_id: u64,
+    pub channel_id: ChannelId,
+    pub caller_id: UserId,
+    pub callee_id: UserId,
+    pub accepted: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Subscription {
@@ -124,6 +133,8 @@ pub struct ServerState {
     pub db: Arc<Database>,
     pub peers: DashMap<UserId, Arc<PeerState>>,
     pub offline_members: DashMap<String, OfflineMember>,
+    pub active_calls: DashMap<u64, PrivateCall>,
+    pub next_call_id: AtomicU64,
     pub next_user_id: AtomicU32,
     pub metrics: ServerMetrics,
     pub host_mon: Mutex<HostMonitor>,
@@ -169,6 +180,8 @@ impl ServerState {
             db,
             peers: DashMap::new(),
             offline_members: DashMap::new(),
+            active_calls: DashMap::new(),
+            next_call_id: AtomicU64::new(1),
             next_user_id: AtomicU32::new(1),
             metrics,
             host_mon: Mutex::new(HostMonitor::new()),
@@ -304,11 +317,107 @@ impl ServerState {
         self.next_user_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub fn alloc_call_id(&self) -> (u64, ChannelId) {
+        let id = self.next_call_id.fetch_add(1, Ordering::Relaxed);
+        (id, PRIVATE_CALL_CHANNEL_BASE + id)
+    }
+
+    pub fn find_user_call(&self, user_id: UserId) -> Option<PrivateCall> {
+        self.active_calls
+            .iter()
+            .find(|e| e.value().caller_id == user_id || e.value().callee_id == user_id)
+            .map(|e| e.value().clone())
+    }
+
+    pub fn can_join_voice_channel(&self, user_id: UserId, channel_id: ChannelId) -> bool {
+        if !is_private_call_channel(channel_id) {
+            return true;
+        }
+        self.active_calls.iter().any(|e| {
+            let c = e.value();
+            c.channel_id == channel_id
+                && c.accepted
+                && (c.caller_id == user_id || c.callee_id == user_id)
+        })
+    }
+
+    /// Mask private 1-on-1 call voice/stream status from non-participants so private calls stay hidden.
+    pub fn mask_user_info_for(&self, info: &UserInfo, viewer_id: UserId) -> UserInfo {
+        let mut out = info.clone();
+        if let Some(vc) = out.voice_channel {
+            if is_private_call_channel(vc) && viewer_id != out.id {
+                let is_participant = self.active_calls.iter().any(|e| {
+                    let c = e.value();
+                    c.channel_id == vc
+                        && (c.caller_id == viewer_id || c.callee_id == viewer_id)
+                });
+                if !is_participant {
+                    out.voice_channel = None;
+                    out.streaming = None;
+                    out.speaking = false;
+                }
+            }
+        }
+        out
+    }
+
     pub fn snapshot_users(&self) -> Vec<UserInfo> {
         self.peers
             .iter()
             .map(|e| e.value().info.read().clone())
             .collect()
+    }
+
+    pub fn snapshot_users_for(&self, viewer_id: UserId) -> Vec<UserInfo> {
+        self.peers
+            .iter()
+            .map(|e| {
+                let raw = e.value().info.read().clone();
+                self.mask_user_info_for(&raw, viewer_id)
+            })
+            .collect()
+    }
+
+    pub fn broadcast_user_updated(&self, info: &UserInfo) {
+        for entry in self.peers.iter() {
+            let viewer_id = *entry.key();
+            let masked = self.mask_user_info_for(info, viewer_id);
+            entry.value().send_ctrl(ServerMsg::UserUpdated(masked));
+        }
+    }
+
+    /// Terminate any active or ringing private call involving `user_id` and notify both participants.
+    pub fn end_calls_for_user(&self, user_id: UserId, reason: &str) {
+        let ids: Vec<u64> = self
+            .active_calls
+            .iter()
+            .filter(|e| e.value().caller_id == user_id || e.value().callee_id == user_id)
+            .map(|e| *e.key())
+            .collect();
+        for call_id in ids {
+            if let Some((_, call)) = self.active_calls.remove(&call_id) {
+                for pid in [call.caller_id, call.callee_id] {
+                    if let Some(p) = self.peers.get(&pid) {
+                        if call.accepted {
+                            let updated = {
+                                let mut info = p.info.write();
+                                if info.voice_channel == Some(call.channel_id) {
+                                    info.voice_channel = None;
+                                    info.speaking = false;
+                                    info.streaming = None;
+                                }
+                                info.clone()
+                            };
+                            self.broadcast_user_updated(&updated);
+                        }
+                        p.send_ctrl(ServerMsg::CallEnded {
+                            call_id: call.call_id,
+                            reason: reason.to_string(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     pub fn broadcast_ctrl(&self, msg: ServerMsg, except: Option<UserId>) {

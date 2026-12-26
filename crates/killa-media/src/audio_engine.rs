@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use crate::audio_codec::{KillaOpusDecoder, KillaOpusEncoder, OPUS_SAMPLE_RATE};
-use crate::audio_dsp::{resample_linear, AudioMeter, VoiceDsp};
+use crate::audio_dsp::{resample_linear, AcousticEchoCanceller, AudioMeter, VoiceDsp};
 
 /// Outgoing encoded audio frame ready for QUIC datagram transmission.
 pub struct OutgoingAudioPacket {
@@ -54,6 +54,13 @@ struct PeerAudioState {
     jitter: VecDeque<f32>, // interleaved stereo @ 48 kHz
     stereo: bool,
     primed: bool,
+    /// Last output stereo sample (used for smooth exponential fade-out on brief packet underruns instead of hard clicks).
+    last_l: f32,
+    last_r: f32,
+    /// Consecutive 10ms ticks with an empty jitter buffer before requiring re-prime.
+    underrun_ticks: u8,
+    /// Remaining frames of 2ms fade-in when resuming after an underrun/re-prime.
+    fade_in_rem: u16,
 }
 
 impl PeerAudioState {
@@ -64,6 +71,10 @@ impl PeerAudioState {
             jitter: VecDeque::with_capacity(OPUS_SAMPLE_RATE as usize / 2),
             stereo,
             primed: false,
+            last_l: 0.0,
+            last_r: 0.0,
+            underrun_ticks: 0,
+            fade_in_rem: 0,
         })
     }
 }
@@ -112,6 +123,8 @@ impl AudioEngine {
         let (raw_in_tx, raw_in_rx) = bounded::<Vec<f32>>(64);
         let (incoming_tx, incoming_rx) = bounded::<IncomingAudioPacket>(256);
         let (loopback_tx, loopback_rx) = bounded::<Vec<f32>>(32);
+        // Shared mono 48 kHz far-end playback reference fed into Acoustic Echo Cancellation (AEC).
+        let aec_ref_buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(9_600)));
 
         let host = cpal::default_host();
 
@@ -142,6 +155,7 @@ impl AudioEngine {
             let ptt_a = ptt_active.clone();
             let lb_a = loopback_test.clone();
             let meter_a = mic_meter.clone();
+            let aec_ref_a = aec_ref_buf.clone();
             let stop_a = stop.clone();
             std::thread::Builder::new()
                 .name("killa-audio-tx".into())
@@ -155,6 +169,7 @@ impl AudioEngine {
                         ptt_a,
                         lb_a,
                         meter_a,
+                        aec_ref_a,
                         stop_a,
                     );
                 })?;
@@ -177,6 +192,8 @@ impl AudioEngine {
             let deaf_a = deafened.clone();
             let sfx_a = sfx_queue.clone();
             let out_buf = mix_out_buf.clone();
+            let aec_ref_r = aec_ref_buf.clone();
+            let lb_r = loopback_test.clone();
             let stop_a = stop.clone();
             std::thread::Builder::new()
                 .name("killa-audio-rx".into())
@@ -190,6 +207,8 @@ impl AudioEngine {
                         deaf_a,
                         sfx_a,
                         out_buf,
+                        aec_ref_r,
+                        lb_r,
                         stop_a,
                     );
                 })?;
@@ -506,9 +525,12 @@ fn sender_worker(
     ptt_active: Arc<AtomicBool>,
     loopback_test: Arc<AtomicBool>,
     meter_arc: Arc<RwLock<AudioMeter>>,
+    aec_ref_buf: Arc<Mutex<VecDeque<f32>>>,
     stop: Arc<AtomicBool>,
 ) {
     let mut dsp = VoiceDsp::new(OPUS_SAMPLE_RATE as f32);
+    let mut aec = AcousticEchoCanceller::new();
+    let mut far_ref = Vec::<f32>::with_capacity(960);
     let mut acc = VecDeque::<f32>::with_capacity(8192);
     let mut cur_cfg = cfg_arc.read().clone();
     let mut enc = KillaOpusEncoder::new(cur_cfg.stereo, cur_cfg.frame_ms, cur_cfg.bitrate_kbps).ok();
@@ -520,6 +542,9 @@ fn sender_worker(
             continue;
         };
         let cfg = cfg_arc.read().clone();
+        if cfg.echo_cancellation != cur_cfg.echo_cancellation {
+            aec.reset();
+        }
         if cfg.stereo != cur_cfg.stereo || cfg.frame_ms != cur_cfg.frame_ms {
             enc = KillaOpusEncoder::new(cfg.stereo, cfg.frame_ms, cfg.bitrate_kbps).ok();
             saver_enc = KillaOpusEncoder::new(false, cfg.frame_ms, 48).ok();
@@ -532,9 +557,27 @@ fn sender_worker(
         cur_cfg = cfg;
 
         acc.extend(chunk);
+        // Bound mic input accumulator to ~60ms so capture jitter never adds voice delay.
+        if acc.len() > 2880 {
+            let drop_n = acc.len() - 1440;
+            acc.drain(0..drop_n);
+        }
         let frame_samples = cur_cfg.samples_per_frame_48k();
         while acc.len() >= frame_samples {
             let mut mono: Vec<f32> = acc.drain(0..frame_samples).collect();
+
+            // Pull synchronized mono far-end playback reference for Acoustic Echo Cancellation.
+            far_ref.clear();
+            {
+                let mut rbuf = aec_ref_buf.lock();
+                for _ in 0..frame_samples {
+                    far_ref.push(rbuf.pop_front().unwrap_or(0.0));
+                }
+            }
+            if cur_cfg.echo_cancellation && !loopback_test.load(Ordering::Relaxed) {
+                aec.process_frame(&mut mono, &far_ref);
+            }
+
             let meter = dsp.process_mono(
                 &mut mono,
                 cur_cfg.denoise,
@@ -618,6 +661,8 @@ fn receiver_mixer_worker(
     deafened: Arc<AtomicBool>,
     sfx_queue: Arc<Mutex<VecDeque<f32>>>,
     mix_out_buf: Arc<Mutex<VecDeque<f32>>>,
+    aec_ref_buf: Arc<Mutex<VecDeque<f32>>>,
+    loopback_test: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     let mut voice_peers: HashMap<UserId, PeerAudioState> = HashMap::new();
@@ -670,9 +715,19 @@ fn receiver_mixer_worker(
                             );
                         }
                     }
-                    // Cap jitter buffer to 400ms to prevent latency drift.
-                    if peer.jitter.len() < (OPUS_SAMPLE_RATE as usize * 2) * 2 / 5 {
-                        peer.jitter.extend(pcm);
+                    peer.jitter.extend(pcm);
+                    // Tight low-latency jitter caps (trim OLDEST frames on overflow so audio stays live!):
+                    // - Voice: max 140 ms (13,440 stereo samples), trim down to 60 ms (5,760)
+                    // - Stream Audio: max 180 ms (17,280 stereo samples), trim down to 70 ms (6,720)
+                    let (max_cap, trim_to) = if pkt.is_app_audio {
+                        (17_280usize, 6_720usize)
+                    } else {
+                        (13_440usize, 5_760usize)
+                    };
+                    if peer.jitter.len() > max_cap {
+                        let drop_n = (peer.jitter.len() - trim_to) & !1;
+                        peer.jitter.drain(0..drop_n);
+                        peer.fade_in_rem = 96; // 2ms smooth crossfade after trim
                     }
                 }
             }
@@ -686,27 +741,53 @@ fn receiver_mixer_worker(
             let cfgs = rx_cfgs.read();
             for (&uid, peer) in voice_peers.iter_mut() {
                 let cfg = cfgs.get(&uid).cloned().unwrap_or_default();
-                let target_prime = (cfg.jitter_ms.max(5) * 48 * 2) as usize;
+                let target_prime = (cfg.jitter_ms.clamp(20, 120) * 48 * 2) as usize;
                 if !peer.primed && peer.jitter.len() >= target_prime {
                     peer.primed = true;
+                    peer.underrun_ticks = 0;
+                    peer.fade_in_rem = 96;
                 }
                 if peer.primed && !cfg.muted {
                     let pan_l = (1.0 - cfg.pan.max(0.0)).clamp(0.0, 1.0);
                     let pan_r = (1.0 + cfg.pan.min(0.0)).clamp(0.0, 1.0);
+                    let mut had_samples = false;
                     for i in 0..mix_frames {
-                        let l = peer.jitter.pop_front().unwrap_or(0.0);
-                        let r = peer.jitter.pop_front().unwrap_or(0.0);
-                        let (l, r) = if cfg.mono_downmix {
-                            let m = 0.5 * (l + r);
-                            (m, m)
+                        let (mut l, mut r) = if peer.jitter.len() >= 2 {
+                            had_samples = true;
+                            let sl = peer.jitter.pop_front().unwrap_or(0.0);
+                            let sr = peer.jitter.pop_front().unwrap_or(0.0);
+                            if peer.fade_in_rem > 0 {
+                                let g = 1.0 - (peer.fade_in_rem as f32 / 96.0);
+                                peer.fade_in_rem -= 1;
+                                (sl * g, sr * g)
+                            } else {
+                                (sl, sr)
+                            }
                         } else {
-                            (l, r)
+                            // Smooth exponential decay on brief packet underrun (zero hard clicks!).
+                            peer.last_l *= 0.96;
+                            peer.last_r *= 0.96;
+                            (peer.last_l, peer.last_r)
                         };
+                        peer.last_l = l;
+                        peer.last_r = r;
+                        if cfg.mono_downmix {
+                            let m = 0.5 * (l + r);
+                            l = m;
+                            r = m;
+                        }
                         mix[i * 2] += l * cfg.volume * pan_l;
                         mix[i * 2 + 1] += r * cfg.volume * pan_r;
                     }
-                    if peer.jitter.is_empty() {
-                        peer.primed = false;
+                    if had_samples {
+                        peer.underrun_ticks = 0;
+                    } else {
+                        peer.underrun_ticks = peer.underrun_ticks.saturating_add(1);
+                        if peer.underrun_ticks >= 3 {
+                            peer.primed = false;
+                            peer.last_l = 0.0;
+                            peer.last_r = 0.0;
+                        }
                     }
                 } else if cfg.muted {
                     for _ in 0..(mix_frames * 2) {
@@ -716,22 +797,52 @@ fn receiver_mixer_worker(
             }
             drop(cfgs);
 
-            // Mix app-stream game audio honoring per-stream volume/mute.
+            // Mix app-stream game audio with 50ms jitter cushion & click-free underrun smoothing!
             let vols = stream_vols.read();
             for (&uid, peer) in app_peers.iter_mut() {
                 let (vol, muted) = vols.get(&uid).copied().unwrap_or((1.0, false));
-                if !peer.primed && peer.jitter.len() >= 1920 {
+                // Prime to 50ms (4,800 interleaved stereo samples = 5 x 10ms Opus frames) so normal
+                // internet jitter never starves continuous game/music audio.
+                if !peer.primed && peer.jitter.len() >= 4_800 {
                     peer.primed = true;
+                    peer.underrun_ticks = 0;
+                    peer.fade_in_rem = 96;
                 }
                 if peer.primed && !muted {
+                    let mut had_samples = false;
                     for i in 0..mix_frames {
-                        let l = peer.jitter.pop_front().unwrap_or(0.0);
-                        let r = peer.jitter.pop_front().unwrap_or(0.0);
+                        let (l, r) = if peer.jitter.len() >= 2 {
+                            had_samples = true;
+                            let sl = peer.jitter.pop_front().unwrap_or(0.0);
+                            let sr = peer.jitter.pop_front().unwrap_or(0.0);
+                            if peer.fade_in_rem > 0 {
+                                let g = 1.0 - (peer.fade_in_rem as f32 / 96.0);
+                                peer.fade_in_rem -= 1;
+                                (sl * g, sr * g)
+                            } else {
+                                (sl, sr)
+                            }
+                        } else {
+                            // Soft exponential decay over ~2ms instead of hard-zero square-wave pops!
+                            peer.last_l *= 0.965;
+                            peer.last_r *= 0.965;
+                            (peer.last_l, peer.last_r)
+                        };
+                        peer.last_l = l;
+                        peer.last_r = r;
                         mix[i * 2] += l * vol;
                         mix[i * 2 + 1] += r * vol;
                     }
-                    if peer.jitter.is_empty() {
-                        peer.primed = false;
+                    if had_samples {
+                        peer.underrun_ticks = 0;
+                    } else {
+                        // Tolerate up to 40ms of brief jitter gap before re-priming (eliminates choppy restarts!).
+                        peer.underrun_ticks = peer.underrun_ticks.saturating_add(1);
+                        if peer.underrun_ticks >= 4 {
+                            peer.primed = false;
+                            peer.last_l = 0.0;
+                            peer.last_r = 0.0;
+                        }
                     }
                 } else if muted {
                     for _ in 0..(mix_frames * 2) {
@@ -766,10 +877,26 @@ fn receiver_mixer_worker(
             *s = (*s * master_gain).tanh();
         }
 
+        // Feed post-gain mono playback signal to Acoustic Echo Cancellation (AEC) reference buffer!
+        if !loopback_test.load(Ordering::Relaxed) {
+            let mut rbuf = aec_ref_buf.lock();
+            for i in 0..mix_frames {
+                rbuf.push_back(0.5 * (mix[i * 2] + mix[i * 2 + 1]));
+            }
+            // Keep max ~100ms (4,800 mono samples) so AEC reference stays tight and synchronized.
+            if rbuf.len() > 4_800 {
+                let drop_n = rbuf.len() - 2_400;
+                rbuf.drain(0..drop_n);
+            }
+        }
+
         {
             let mut out = mix_out_buf.lock();
-            if out.len() < 48_000 {
-                out.extend(mix);
+            out.extend(mix);
+            // Tight 80ms stereo output buffer cap (7,680 samples) instead of 500ms -> crisp low-latency playback!
+            if out.len() > 7_680 {
+                let drop_n = (out.len() - 5_760) & !1;
+                out.drain(0..drop_n);
             }
         }
 

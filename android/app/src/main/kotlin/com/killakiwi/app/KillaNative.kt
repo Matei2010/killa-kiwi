@@ -48,8 +48,19 @@ object KillaNative {
     external fun nativeDisconnect()
     external fun nativeSendMessage(channelId: Long, content: String, encrypted: Boolean)
     external fun nativeSetPresence(presence: String, customStatus: String)
+    external fun nativeCallUser(targetUserId: Long)
+    external fun nativeAcceptCall(callId: Long)
+    external fun nativeDeclineCall(callId: Long)
+    external fun nativeEndCall(callId: Long)
     external fun nativePollSnapshot(): String
 }
+
+data class KillaCallInfo(
+    val callId: Long,
+    val peerUserId: Long,
+    val peerName: String,
+    val channelId: Long = 0L,
+)
 
 data class KillaChannel(
     val id: Long,
@@ -119,6 +130,10 @@ data class KillaSnapshot(
     val users: List<KillaUser> = emptyList(),
     val offlineMembers: List<KillaOfflineMember> = emptyList(),
     val messagesByChannel: Map<Long, List<KillaMessage>> = emptyMap(),
+    val incomingCall: KillaCallInfo? = null,
+    val outgoingCall: KillaCallInfo? = null,
+    val activePrivateCall: KillaCallInfo? = null,
+    val callNotice: String? = null,
 )
 
 fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
@@ -226,6 +241,17 @@ fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
             }
         }
 
+        fun parseCallObj(key: String): KillaCallInfo? {
+            if (root.isNull(key)) return null
+            val o = root.optJSONObject(key) ?: return null
+            return KillaCallInfo(
+                callId = o.optLong("call_id", 0L),
+                peerUserId = o.optLong("peer_user_id", 0L),
+                peerName = o.optString("peer_name", "Friend"),
+                channelId = o.optLong("channel_id", 0L),
+            )
+        }
+
         val stats = root.optJSONObject("server_stats")
         KillaSnapshot(
             connected = root.optBoolean("connected", false),
@@ -257,6 +283,10 @@ fun parseKillaSnapshot(rawJson: String): KillaSnapshot {
             users = users,
             offlineMembers = offline,
             messagesByChannel = msgMap,
+            incomingCall = parseCallObj("incoming_call"),
+            outgoingCall = parseCallObj("outgoing_call"),
+            activePrivateCall = parseCallObj("active_private_call"),
+            callNotice = if (root.isNull("call_notice")) null else root.optString("call_notice", "").takeIf { it.isNotBlank() },
         )
     } catch (_: Throwable) {
         KillaSnapshot()

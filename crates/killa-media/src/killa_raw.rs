@@ -162,6 +162,69 @@ pub fn scale_rgba(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec
     out
 }
 
+/// Compute aspect-ratio-preserving even encoder dimensions `(w, h)` fitted inside `(max_w, max_h)`.
+/// Prevents stretching on 21:9 ultrawide, 16:10 laptops, 4:3, portrait monitors, or arbitrary windows!
+pub fn fit_dimensions_even(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    if src_w == 0 || src_h == 0 {
+        return ((max_w.max(16)) & !1, (max_h.max(16)) & !1);
+    }
+    let mw = max_w.max(16) as f64;
+    let mh = max_h.max(16) as f64;
+    let scale = (mw / src_w as f64).min(mh / src_h as f64);
+    let w = ((src_w as f64 * scale).round() as u32).clamp(16, max_w.max(16)) & !1;
+    let h = ((src_h as f64 * scale).round() as u32).clamp(16, max_h.max(16)) & !1;
+    (w.max(16), h.max(16))
+}
+
+/// Scale RGBA frame into `(dw, dh)` while STRICTLY preserving the source aspect ratio,
+/// centering the image with crisp black letterbox/pillarbox bars when ratios differ.
+/// Returns `(rgba, offset_x, offset_y, fit_w, fit_h)` so cursor compositing aligns pixel-perfectly.
+pub fn scale_rgba_fit_letterbox(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> (Vec<u8>, usize, usize, usize, usize) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return (vec![0u8; dw * dh * 4], 0, 0, dw, dh);
+    }
+    if sw == dw && sh == dh {
+        return (src[..(sw * sh * 4)].to_vec(), 0, 0, dw, dh);
+    }
+    // Check if aspect ratios already match within 0.8% -> direct fast full-frame scale.
+    let src_ar = sw as f64 / sh as f64;
+    let dst_ar = dw as f64 / dh as f64;
+    if ((src_ar - dst_ar).abs() / dst_ar) < 0.008 {
+        return (scale_rgba(src, sw, sh, dw, dh), 0, 0, dw, dh);
+    }
+
+    let scale = (dw as f64 / sw as f64).min(dh as f64 / sh as f64);
+    let fit_w = ((sw as f64 * scale).round() as usize).clamp(1, dw);
+    let fit_h = ((sh as f64 * scale).round() as usize).clamp(1, dh);
+    let off_x = (dw - fit_w) / 2;
+    let off_y = (dh - fit_h) / 2;
+
+    // Fill black opaque background (RGBA = 0,0,0,255).
+    let mut out = vec![0u8; dw * dh * 4];
+    for px in out.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+
+    for y in 0..fit_h {
+        let sy = (y * sh) / fit_h;
+        let src_row = sy * sw * 4;
+        let dst_row = (off_y + y) * dw * 4;
+        for x in 0..fit_w {
+            let sx = (x * sw) / fit_w;
+            let si = src_row + sx * 4;
+            let di = dst_row + (off_x + x) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    (out, off_x, off_y, fit_w, fit_h)
+}
+
 /// Fast RGBA -> NV12 conversion (BT.601 studio range) for Media Foundation encoders.
 pub fn rgba_to_nv12(rgba: &[u8], width: usize, height: usize, out: &mut Vec<u8>) {
     let y_len = width * height;

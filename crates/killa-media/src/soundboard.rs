@@ -8,6 +8,7 @@ pub enum BuiltinSfx {
     LeaveTone,
     ClipSaved,
     KiwiZap,
+    CallRing,
 }
 
 impl BuiltinSfx {
@@ -28,6 +29,7 @@ impl BuiltinSfx {
             "builtin:leave" => Some(Self::LeaveTone),
             "builtin:clip" => Some(Self::ClipSaved),
             "builtin:zap" => Some(Self::KiwiZap),
+            "builtin:ring" => Some(Self::CallRing),
             _ => None,
         }
     }
@@ -70,6 +72,20 @@ impl BuiltinSfx {
                     out.push(s * 0.92);
                 }
                 out
+            }
+            BuiltinSfx::CallRing => {
+                // Warm, crisp two-pulse dual-tone private call chime (non-harsh, ~0.85s).
+                synth_notes(
+                    &[
+                        (587.33, 0.00, 0.18), // D5
+                        (880.00, 0.00, 0.18), // A5
+                        (659.25, 0.24, 0.22), // E5
+                        (987.77, 0.24, 0.22), // B5
+                        (587.33, 0.50, 0.30), // D5
+                        (880.00, 0.50, 0.30), // A5
+                    ],
+                    0.85,
+                )
             }
         }
     }

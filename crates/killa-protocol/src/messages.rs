@@ -64,6 +64,15 @@ pub struct ActivityInfo {
 /// Maximum allowed base64 length for a user profile picture or server icon (~1 MiB base64 ≈ 768 KiB static/animated GIF).
 pub const MAX_AVATAR_B64_LEN: usize = 1024 * 1024;
 
+/// Channel IDs at or above this threshold are reserved for isolated Private 1-on-1 Calls
+/// (never shown in the public voice channel list; strictly limited to the two participants).
+pub const PRIVATE_CALL_CHANNEL_BASE: ChannelId = 1_000_000_000;
+
+#[inline]
+pub fn is_private_call_channel(id: ChannelId) -> bool {
+    id >= PRIVATE_CALL_CHANNEL_BASE
+}
+
 /// Selectable cosmetic frame / decoration rendered around a user's avatar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum AvatarCosmetic {
@@ -459,6 +468,22 @@ pub enum ClientMsg {
         pubkey: [u8; 32],
         hw_caps: HardwareCapabilities,
     },
+    /// Initiate a private 1-on-1 voice & screen-share call directly with another online user.
+    CallUser {
+        target_user_id: UserId,
+    },
+    /// Accept an incoming private 1-on-1 call.
+    AcceptCall {
+        call_id: u64,
+    },
+    /// Decline an incoming private 1-on-1 call (or cancel an outgoing ringing call).
+    DeclineCall {
+        call_id: u64,
+    },
+    /// Hang up an active or ringing private 1-on-1 call.
+    EndCall {
+        call_id: u64,
+    },
 }
 
 /// Control messages sent from Server -> Client.
@@ -574,6 +599,30 @@ pub enum ServerMsg {
     /// Authentication or verification failed with a user-facing error.
     AuthError {
         message: String,
+    },
+    /// Sent to callee when another user is calling them privately (1-on-1).
+    IncomingCall {
+        call_id: u64,
+        from_user_id: UserId,
+        from_name: String,
+    },
+    /// Sent to caller confirming their private call is ringing on the target's device.
+    CallRinging {
+        call_id: u64,
+        target_user_id: UserId,
+        target_name: String,
+    },
+    /// Sent to both participants when the call is accepted; both are moved into the isolated `channel_id`.
+    CallConnected {
+        call_id: u64,
+        channel_id: ChannelId,
+        peer_user_id: UserId,
+        peer_name: String,
+    },
+    /// Sent when a private call is declined, cancelled, missed, or ended.
+    CallEnded {
+        call_id: u64,
+        reason: String,
     },
 }
 

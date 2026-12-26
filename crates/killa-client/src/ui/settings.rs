@@ -343,6 +343,13 @@ fn show_audio_sender(app: &mut KillaApp, ui: &mut egui::Ui) {
     section_card(ui, "DSP & VOICE PROCESSING", None, &pal, |ui| {
         changed |= toggle_row(
             ui,
+            "Acoustic Echo Cancellation (AEC)",
+            Some("Eliminates speaker & headset bleed so friends never hear themselves echoed back"),
+            &mut app.audio_sender.echo_cancellation,
+            &pal,
+        );
+        changed |= toggle_row(
+            ui,
             "Stereo Audio",
             Some("Transmit full stereo image instead of mono"),
             &mut app.audio_sender.stereo,

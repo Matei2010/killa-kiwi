@@ -20,6 +20,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+#[derive(Debug, Clone, Serialize, Default)]
+struct AndroidCallInfo {
+    call_id: u64,
+    peer_user_id: UserId,
+    peer_name: String,
+    channel_id: ChannelId,
+}
+
 /// Full JSON snapshot polled by Kotlin Jetpack Compose at ~10 Hz.
 #[derive(Debug, Clone, Serialize, Default)]
 struct AndroidUiSnapshot {
@@ -43,6 +51,10 @@ struct AndroidUiSnapshot {
     messages_by_channel: HashMap<ChannelId, Vec<ChatMessage>>,
     my_voice_channel: Option<ChannelId>,
     e2ee_enabled: bool,
+    incoming_call: Option<AndroidCallInfo>,
+    outgoing_call: Option<AndroidCallInfo>,
+    active_private_call: Option<AndroidCallInfo>,
+    call_notice: Option<String>,
 }
 
 enum CtrlCmd {
@@ -193,6 +205,8 @@ fn build_client_config(pin: [u8; 32]) -> Result<quinn::ClientConfig> {
     transport.mtu_discovery_config(None);
     transport.keep_alive_interval(Some(Duration::from_secs(3)));
     transport.max_idle_timeout(Some(Duration::from_secs(25).try_into()?));
+    transport.datagram_receive_buffer_size(Some(512 * 1024));
+    transport.datagram_send_buffer_size(256 * 1024);
     transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
     cfg.transport_config(Arc::new(transport));
@@ -404,6 +418,68 @@ fn apply_server_msg(
         ServerMsg::Stats(s) => {
             st.server_stats = s;
         }
+        ServerMsg::IncomingCall {
+            call_id,
+            from_user_id,
+            from_name,
+        } => {
+            st.incoming_call = Some(AndroidCallInfo {
+                call_id,
+                peer_user_id: from_user_id,
+                peer_name: from_name,
+                channel_id: 0,
+            });
+            st.call_notice = None;
+        }
+        ServerMsg::CallRinging {
+            call_id,
+            target_user_id,
+            target_name,
+        } => {
+            st.outgoing_call = Some(AndroidCallInfo {
+                call_id,
+                peer_user_id: target_user_id,
+                peer_name: target_name,
+                channel_id: 0,
+            });
+            st.call_notice = None;
+        }
+        ServerMsg::CallConnected {
+            call_id,
+            channel_id,
+            peer_user_id,
+            peer_name,
+        } => {
+            st.incoming_call = None;
+            st.outgoing_call = None;
+            st.my_voice_channel = Some(channel_id);
+            st.active_private_call = Some(AndroidCallInfo {
+                call_id,
+                peer_user_id,
+                peer_name,
+                channel_id,
+            });
+            st.call_notice = None;
+        }
+        ServerMsg::CallEnded { call_id, reason } => {
+            if st.incoming_call.as_ref().is_some_and(|c| c.call_id == call_id || call_id == 0) {
+                st.incoming_call = None;
+            }
+            if st.outgoing_call.as_ref().is_some_and(|c| c.call_id == call_id || call_id == 0) {
+                st.outgoing_call = None;
+            }
+            if let Some(active) = &st.active_private_call {
+                if active.call_id == call_id || call_id == 0 {
+                    if st.my_voice_channel == Some(active.channel_id) {
+                        st.my_voice_channel = None;
+                    }
+                    st.active_private_call = None;
+                }
+            }
+            if !reason.trim().is_empty() {
+                st.call_notice = Some(reason);
+            }
+        }
         _ => {}
     }
 }
@@ -546,6 +622,9 @@ fn send_or_start_auth(invite_str: String, initial_msg: ClientMsg) -> Result<()> 
         let mut st = state().lock();
         st.connected = false;
         st.connecting = false;
+        st.incoming_call = None;
+        st.outgoing_call = None;
+        st.active_private_call = None;
         if let Err(e) = run {
             st.status_error = Some(format!("{e}"));
         }
@@ -845,6 +924,9 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeSignOut(
     let mut st = state().lock();
     st.connected = false;
     st.connecting = false;
+    st.incoming_call = None;
+    st.outgoing_call = None;
+    st.active_private_call = None;
     st.auth_session_token.clear();
     st.auth_stage = "signin".into();
 }
@@ -860,6 +942,9 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeDisconnect(
     let mut st = state().lock();
     st.connected = false;
     st.connecting = false;
+    st.incoming_call = None;
+    st.outgoing_call = None;
+    st.active_private_call = None;
 }
 
 #[no_mangle]
@@ -917,6 +1002,78 @@ pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeSetPresence(
             presence: p,
             custom_status: cs_str,
             activity: ActivityInfo::default(),
+        }));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeCallUser(
+    _env: JNIEnv,
+    _class: JClass,
+    target_user_id: jlong,
+) {
+    if let Some(s) = session_slot().lock().as_ref() {
+        let _ = s.cmd_tx.send(CtrlCmd::Send(ClientMsg::CallUser {
+            target_user_id: target_user_id as UserId,
+        }));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeAcceptCall(
+    _env: JNIEnv,
+    _class: JClass,
+    call_id: jlong,
+) {
+    if let Some(s) = session_slot().lock().as_ref() {
+        let _ = s.cmd_tx.send(CtrlCmd::Send(ClientMsg::AcceptCall {
+            call_id: call_id as u64,
+        }));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeDeclineCall(
+    _env: JNIEnv,
+    _class: JClass,
+    call_id: jlong,
+) {
+    {
+        let mut st = state().lock();
+        if st.incoming_call.as_ref().is_some_and(|c| c.call_id == call_id as u64) {
+            st.incoming_call = None;
+        }
+        if st.outgoing_call.as_ref().is_some_and(|c| c.call_id == call_id as u64) {
+            st.outgoing_call = None;
+        }
+    }
+    if let Some(s) = session_slot().lock().as_ref() {
+        let _ = s.cmd_tx.send(CtrlCmd::Send(ClientMsg::DeclineCall {
+            call_id: call_id as u64,
+        }));
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_killakiwi_app_KillaNative_nativeEndCall(
+    _env: JNIEnv,
+    _class: JClass,
+    call_id: jlong,
+) {
+    {
+        let mut st = state().lock();
+        if let Some(active) = &st.active_private_call {
+            if active.call_id == call_id as u64 {
+                if st.my_voice_channel == Some(active.channel_id) {
+                    st.my_voice_channel = None;
+                }
+                st.active_private_call = None;
+            }
+        }
+    }
+    if let Some(s) = session_slot().lock().as_ref() {
+        let _ = s.cmd_tx.send(CtrlCmd::Send(ClientMsg::EndCall {
+            call_id: call_id as u64,
         }));
     }
 }

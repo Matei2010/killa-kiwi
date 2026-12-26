@@ -10,9 +10,9 @@ pub mod soundboard;
 pub mod video_capture;
 pub mod video_codec;
 
-pub use app_audio::{list_capture_windows, AppAudioCapture, WindowTarget};
+pub use app_audio::{list_capture_windows, AppAudioCapture, LoopbackMode, WindowTarget};
 pub use audio_codec::{KillaOpusDecoder, KillaOpusEncoder, OPUS_SAMPLE_RATE};
-pub use audio_dsp::{AudioMeter, VoiceDsp};
+pub use audio_dsp::{AcousticEchoCanceller, AudioMeter, VoiceDsp};
 pub use audio_engine::{list_audio_devices, AudioEngine, IncomingAudioPacket, OutgoingAudioPacket};
 pub use hw_probe::probe_hardware_capabilities;
 pub use packetizer::{fragment_video_frame, FrameReassembler, ReassembledFrame};
@@ -220,5 +220,98 @@ mod tests {
             );
             assert_eq!(last_dims, (w, h));
         }
+    }
+
+    #[test]
+    fn aec_cancels_delayed_far_end_echo_and_preserves_near_end_speech() {
+        let mut aec = AcousticEchoCanceller::new();
+        let sr = 48_000usize;
+        let frame = 480usize; // 10 ms
+        let delay_samples = 48 * 65; // 65 ms speaker -> mic acoustic delay
+
+        // 1. Transparent bypass when far-end is silent (bit-exact near-end preservation).
+        let orig_voice: Vec<f32> = (0..frame)
+            .map(|i| (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin() * 0.35)
+            .collect();
+        let mut mic_silent_far = orig_voice.clone();
+        let zeros = vec![0.0f32; frame];
+        aec.process_frame(&mut mic_silent_far, &zeros);
+        assert_eq!(mic_silent_far, orig_voice, "AEC must be bit-exact when far-end is silent");
+
+        // 2. Generate broadband speech-like far-end signal (sum of modulated tones + filtered noise).
+        let total_frames = 120usize; // 1.2 seconds
+        let total_samples = total_frames * frame;
+        let mut far_sig = vec![0.0f32; total_samples];
+        let mut rng = 0x51A7_9C23u32;
+        let mut lp = 0.0f32;
+        for i in 0..total_samples {
+            rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+            let white = (rng as f32 / u32::MAX as f32) * 2.0 - 1.0;
+            lp = lp * 0.85 + white * 0.15;
+            let t = i as f32 / sr as f32;
+            let tone = (2.0 * std::f32::consts::PI * 420.0 * t).sin() * 0.25
+                + (2.0 * std::f32::consts::PI * 910.0 * t).sin() * 0.15;
+            far_sig[i] = (lp * 0.6 + tone) * 0.7;
+        }
+
+        // Simulate room acoustic path: 65ms primary reflection (0.55) + 67ms secondary reflection (0.18).
+        let mut in_energy_tail = 0.0f64;
+        let mut out_energy_tail = 0.0f64;
+        for f in 0..total_frames {
+            let base = f * frame;
+            let far_chunk = &far_sig[base..base + frame];
+            let mut mic_chunk = vec![0.0f32; frame];
+            for k in 0..frame {
+                let idx = base + k;
+                let e1 = if idx >= delay_samples {
+                    far_sig[idx - delay_samples] * 0.55
+                } else {
+                    0.0
+                };
+                let e2 = if idx >= delay_samples + 96 {
+                    far_sig[idx - delay_samples - 96] * 0.18
+                } else {
+                    0.0
+                };
+                mic_chunk[k] = e1 + e2;
+            }
+            let pre_sq: f64 = mic_chunk.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            aec.process_frame(&mut mic_chunk, far_chunk);
+            let post_sq: f64 = mic_chunk.iter().map(|&v| (v as f64) * (v as f64)).sum();
+            // Measure steady-state suppression in the last 500 ms (after convergence).
+            if f >= 70 {
+                in_energy_tail += pre_sq;
+                out_energy_tail += post_sq;
+            }
+        }
+        let atten_db = 10.0 * (in_energy_tail / out_energy_tail.max(1e-12)).log10();
+        println!("AEC steady-state 65ms delayed echo attenuation: {atten_db:.1} dB");
+        assert!(
+            atten_db >= 15.0,
+            "expected >= 15 dB echo cancellation on 65ms delayed echo, got {atten_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn aspect_ratio_fit_and_letterbox_never_stretches() {
+        // 21:9 ultrawide fitted inside 1920x1080 -> 1920x804 (true 21:9, even dims!)
+        assert_eq!(killa_raw::fit_dimensions_even(3440, 1440, 1920, 1080), (1920, 804));
+        // 16:10 laptop fitted inside 1920x1080 -> 1728x1080
+        assert_eq!(killa_raw::fit_dimensions_even(2560, 1600, 1920, 1080), (1728, 1080));
+        // Portrait monitor fitted inside 1920x1080 -> 608x1080
+        assert_eq!(killa_raw::fit_dimensions_even(1080, 1920, 1920, 1080), (608, 1080));
+        // Standard 16:9 stays exact 1920x1080
+        assert_eq!(killa_raw::fit_dimensions_even(1920, 1080, 1920, 1080), (1920, 1080));
+
+        // Letterboxing a 400x400 square window into 160x90 (16:9) -> centered 90x90 with 35px black bars!
+        let src = vec![200u8; 400 * 400 * 4];
+        let (out, ox, oy, fw, fh) = killa_raw::scale_rgba_fit_letterbox(&src, 400, 400, 160, 90);
+        assert_eq!((ox, oy, fw, fh), (35, 0, 90, 90));
+        // Left pillarbox pixel (x=5, y=45) must be opaque black (0,0,0,255)
+        let bar_idx = (45 * 160 + 5) * 4;
+        assert_eq!(&out[bar_idx..bar_idx + 4], &[0, 0, 0, 255]);
+        // Center content pixel (x=80, y=45) must be bright content (200,200,200,200)
+        let mid_idx = (45 * 160 + 80) * 4;
+        assert_eq!(out[mid_idx], 200);
     }
 }

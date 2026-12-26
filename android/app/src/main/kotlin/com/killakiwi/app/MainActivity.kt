@@ -1550,6 +1550,52 @@ private fun ConnectedAppScaffold(
                     }
                 }
                 UpdateBanner(pal, updateState, onCheckUpdate, onInstallUpdate)
+                snapshot.activePrivateCall?.let { call ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(pal.accent.copy(alpha = 0.16f))
+                            .border(1.dp, pal.accent.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("PRIVATE CALL", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = pal.accent)
+                            Text(call.peerName, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = pal.text)
+                        }
+                        Button(
+                            onClick = { if (KillaNative.loaded) KillaNative.nativeEndCall(call.callId) },
+                            colors = ButtonDefaults.buttonColors(containerColor = pal.crimson, contentColor = Color.White),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("Hang Up", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                } ?: snapshot.outgoingCall?.let { out ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(pal.card)
+                            .border(1.dp, pal.border, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("CALLING...", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = pal.accent)
+                            Text(out.peerName, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = pal.text)
+                        }
+                        OutlinedButton(
+                            onClick = { if (KillaNative.loaded) KillaNative.nativeDeclineCall(out.callId) },
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        ) {
+                            Text("Cancel", fontSize = 11.sp, color = pal.crimson)
+                        }
+                    }
+                }
             }
         },
         bottomBar = {
@@ -1616,11 +1662,15 @@ private fun ConnectedAppScaffold(
                 )
                 2 -> MembersTab(
                     pal = pal,
+                    myUserId = snapshot.myUserId,
                     users = snapshot.users,
                     offline = snapshot.offlineMembers,
+                    activeCall = snapshot.activePrivateCall,
+                    outgoingCall = snapshot.outgoingCall,
                     selectedPresence = selectedPresence,
                     customStatus = customStatus,
                     onUpdatePresence = onUpdatePresence,
+                    onCallUser = { uid -> if (KillaNative.loaded) KillaNative.nativeCallUser(uid) },
                 )
                 else -> SettingsTab(
                     pal = pal,
@@ -1640,6 +1690,55 @@ private fun ConnectedAppScaffold(
                     onDisconnect = onDisconnect,
                     onSignOut = onSignOut,
                 )
+            }
+            snapshot.incomingCall?.let { inc ->
+                val caller = snapshot.users.find { it.id == inc.peerUserId }
+                Dialog(onDismissRequest = {}) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(pal.panel)
+                            .border(1.5.dp, pal.accent, RoundedCornerShape(16.dp))
+                            .padding(20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        KillaAvatar(
+                            name = inc.peerName,
+                            accentRgb = caller?.accentRgb ?: Triple(148, 200, 62),
+                            avatarB64 = caller?.avatarB64,
+                            cosmetic = caller?.avatarCosmetic ?: "none",
+                            size = 56.dp,
+                            presence = "online",
+                            cutoutBg = pal.panel,
+                        )
+                        Text("Incoming Private Call", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = pal.accent)
+                        Text(inc.peerName, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = pal.text)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Button(
+                                onClick = { if (KillaNative.loaded) KillaNative.nativeDeclineCall(inc.callId) },
+                                colors = ButtonDefaults.buttonColors(containerColor = pal.crimson, contentColor = Color.White),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Decline", fontWeight = FontWeight.Bold)
+                            }
+                            Button(
+                                onClick = { if (KillaNative.loaded) KillaNative.nativeAcceptCall(inc.callId) },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = pal.accent,
+                                    contentColor = if (pal.isLight) Color.White else pal.bg,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Accept", fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1957,11 +2056,15 @@ private fun ChannelsTab(
 @Composable
 private fun MembersTab(
     pal: KillaThemeColors,
+    myUserId: Long?,
     users: List<KillaUser>,
     offline: List<KillaOfflineMember>,
+    activeCall: KillaCallInfo?,
+    outgoingCall: KillaCallInfo?,
     selectedPresence: String,
     customStatus: String,
     onUpdatePresence: (String, String) -> Unit,
+    onCallUser: (Long) -> Unit,
 ) {
     var statusDraft by remember(customStatus) { mutableStateOf(customStatus) }
 
@@ -2061,6 +2164,25 @@ private fun MembersTab(
                         )
                     } else if (u.customStatus.isNotBlank()) {
                         Text(u.customStatus, fontSize = 11.sp, color = pal.textDim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                val isMe = myUserId != null && u.id == myUserId
+                val isDnd = u.presence.equals("DoNotDisturb", ignoreCase = true) || u.presence.equals("dnd", ignoreCase = true)
+                val inCallWith = activeCall?.peerUserId == u.id
+                val calling = outgoingCall?.peerUserId == u.id
+                if (!isMe && !isDnd) {
+                    OutlinedButton(
+                        onClick = { onCallUser(u.id) },
+                        enabled = !inCallWith && !calling && activeCall == null && outgoingCall == null,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        shape = RoundedCornerShape(8.dp),
+                    ) {
+                        Text(
+                            if (inCallWith) "In Call" else if (calling) "..." else "Call",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (inCallWith) pal.accent else pal.text,
+                        )
                     }
                 }
             }
